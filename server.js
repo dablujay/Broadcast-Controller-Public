@@ -1649,7 +1649,9 @@ app.post('/api/presentation/convert', requireLocalAuth,
     async (req, res) => {
         try {
             const fileName = String(req.query.name || '').slice(0, 260);
-            const { pdf } = await convertPresentationToPdf(req.body, fileName);
+            const { pdf, source } = await convertPresentationToPdf(req.body, fileName);
+            // Lets the page suggest the Google link import for decks that came from Google Slides.
+            if (source) res.set('X-BC-Deck-Source', source);
             res.set('Content-Type', 'application/pdf');
             res.set('Cache-Control', 'no-store');
             return res.send(pdf);

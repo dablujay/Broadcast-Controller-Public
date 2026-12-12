@@ -550,6 +550,7 @@ export default function PresentationPanel({ socket, isActive }) {
         }
 
         const added = [];
+        const fromGoogle = [];
         const errors = [];
         try {
             for (const file of documents) {
@@ -567,6 +568,7 @@ export default function PresentationPanel({ socket, isActive }) {
                             body: file
                         });
                         if (!response.ok) throw await errorFromResponse(response, `Couldn’t convert ${file.name}.`);
+                        if (response.headers.get('X-BC-Deck-Source') === 'google-slides') fromGoogle.push(file.name);
                         pdfData = await response.arrayBuffer();
                     }
                     const { slides } = await pdfToSlides(pdfData, label);
@@ -601,8 +603,13 @@ export default function PresentationPanel({ socket, isActive }) {
 
         if (skipped > 0) errors.push(`${skipped} file${skipped === 1 ? ' was' : 's were'} skipped because ${skipped === 1 ? 'it isn’t' : 'they aren’t'} a presentation, PDF or image.`);
         // New decks arrive folded; nothing goes on air.
-        if (errors.length) setNotice({ tone: 'error', text: errors.join(' ') });
-        else if (added.length) setNotice({ tone: 'info', text: added.length === 1 ? `Added “${added[0]}”.` : `Added ${added.length} presentations.` });
+        // A .pptx downloaded from Google Slides loses Google's fonts on the way through Keynote;
+        // the link import renders with Google's own fonts and can be updated later.
+        const googleTip = fromGoogle.length
+            ? ` Tip: ${fromGoogle.length === 1 ? 'this file was' : `${fromGoogle.length} of these files were`} made in Google Slides — importing with Add slides → Google Slides link keeps the exact fonts and lets you update it later.`
+            : '';
+        if (errors.length) setNotice({ tone: 'error', text: errors.join(' ') + googleTip });
+        else if (added.length) setNotice({ tone: 'info', text: (added.length === 1 ? `Added “${added[0]}”.` : `Added ${added.length} presentations.`) + googleTip });
     };
 
     const fetchGoogleSlides = async (rawUrl) => {

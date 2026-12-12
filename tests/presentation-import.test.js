@@ -5,6 +5,7 @@ import path from 'path';
 import {
     convertPresentationToPdf,
     convertWithKeynote,
+    detectPresentationSource,
     fetchGoogleSlidesPdf,
     googleSlidesIdFromUrl,
     ImportError
@@ -146,4 +147,28 @@ test('convertWithKeynote retries an export that hits a start-up error', async ()
     assert.equal(calls.filter(c => c === 'export').length, 2);
     assert.equal(calls.at(-1), 'quit');
     await fs.rm(dir, { recursive: true, force: true });
+});
+
+// Minimal one-entry zip (stored, no compression), enough for detectPresentationSource.
+const zipWith = (name, text) => {
+    const data = Buffer.from(text);
+    const nameBuf = Buffer.from(name);
+    const local = Buffer.alloc(30); local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt32LE(data.length, 18); local.writeUInt32LE(data.length, 22);
+    const central = Buffer.alloc(46); central.writeUInt32LE(0x02014b50, 0); central.writeUInt16LE(0, 10);
+    central.writeUInt32LE(data.length, 20); central.writeUInt32LE(data.length, 24); central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt32LE(0, 42);
+    const cdOffset = local.length + nameBuf.length + data.length;
+    const eocd = Buffer.alloc(22); eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(1, 8); eocd.writeUInt16LE(1, 10);
+    eocd.writeUInt32LE(central.length + nameBuf.length, 12); eocd.writeUInt32LE(cdOffset, 16);
+    return Buffer.concat([local, nameBuf, data, central, nameBuf, eocd]);
+};
+
+test('detectPresentationSource spots a .pptx exported from Google Slides', () => {
+    const google = zipWith('ppt/slides/slide1.xml', '<p:sp><p:nvSpPr><p:cNvPr id="27" name="Google Shape;27;p8"/></p:nvSpPr></p:sp>');
+    const powerpoint = zipWith('ppt/slides/slide1.xml', '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/></p:nvSpPr></p:sp>');
+    assert.equal(detectPresentationSource(google, 'Sunday.pptx'), 'google-slides');
+    assert.equal(detectPresentationSource(powerpoint, 'Sunday.pptx'), '');
+    assert.equal(detectPresentationSource(google, 'Sunday.key'), '');
+    assert.equal(detectPresentationSource(Buffer.from('not a zip'), 'Sunday.pptx'), '');
 });

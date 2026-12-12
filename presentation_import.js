@@ -11,6 +11,7 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
+import zlib from 'zlib';
 
 export const CONVERTIBLE_EXTENSIONS = new Set(['ppt', 'pptx', 'pps', 'ppsx', 'pptm', 'key', 'odp']);
 export const MAX_IMPORT_BYTES = 300 * 1024 * 1024;
@@ -189,6 +190,53 @@ function noConverterMessage(platform) {
 }
 
 // Converts a presentation file's bytes to PDF bytes.
+// Reads one file out of a .pptx (a zip) without a zip dependency: find the entry in the
+// central directory, then inflate its data. Returns null if anything doesn't line up.
+function readZipEntry(buffer, wantedName, maxBytes = 5 * 1024 * 1024) {
+    try {
+        const EOCD = 0x06054b50;
+        let eocd = -1;
+        for (let i = buffer.length - 22; i >= Math.max(0, buffer.length - 66000); i--) {
+            if (buffer.readUInt32LE(i) === EOCD) { eocd = i; break; }
+        }
+        if (eocd < 0) return null;
+        const entries = buffer.readUInt16LE(eocd + 10);
+        let ptr = buffer.readUInt32LE(eocd + 16);
+        for (let n = 0; n < entries && ptr + 46 <= buffer.length; n++) {
+            if (buffer.readUInt32LE(ptr) !== 0x02014b50) return null;
+            const method = buffer.readUInt16LE(ptr + 10);
+            const compSize = buffer.readUInt32LE(ptr + 20);
+            const nameLen = buffer.readUInt16LE(ptr + 28);
+            const extraLen = buffer.readUInt16LE(ptr + 30);
+            const commentLen = buffer.readUInt16LE(ptr + 32);
+            const localOffset = buffer.readUInt32LE(ptr + 42);
+            const name = buffer.toString('utf8', ptr + 46, ptr + 46 + nameLen);
+            if (name === wantedName) {
+                if (compSize > maxBytes) return null;
+                const localNameLen = buffer.readUInt16LE(localOffset + 26);
+                const localExtraLen = buffer.readUInt16LE(localOffset + 28);
+                const start = localOffset + 30 + localNameLen + localExtraLen;
+                const data = buffer.subarray(start, start + compSize);
+                if (method === 0) return data;
+                if (method === 8) return zlib.inflateRawSync(data, { maxOutputLength: maxBytes });
+                return null;
+            }
+            ptr += 46 + nameLen + extraLen + commentLen;
+        }
+    } catch {
+        // Not a readable zip — treat as unknown.
+    }
+    return null;
+}
+
+// Google Slides names every shape it exports "Google Shape;<n>;<page>"; PowerPoint and Keynote
+// never do. Used to suggest importing from the Google link instead, which keeps exact fonts.
+export function detectPresentationSource(buffer, fileName = '') {
+    if (!/\.pptx$/i.test(fileName)) return '';
+    const slide = readZipEntry(buffer, 'ppt/slides/slide1.xml');
+    return slide && slide.toString('utf8').includes('Google Shape;') ? 'google-slides' : '';
+}
+
 export async function convertPresentationToPdf(buffer, fileName, {
     platform = process.platform,
     execFile = defaultExecFile,
@@ -213,7 +261,7 @@ export async function convertPresentationToPdf(buffer, fileName, {
             try {
                 await converter.run(execFile, inputPath, workDir);
                 const pdf = await fs.readFile(path.join(workDir, 'out.pdf'));
-                if (pdf.length) return { pdf, converter: converter.name };
+                if (pdf.length) return { pdf, converter: converter.name, source: detectPresentationSource(buffer, fileName) };
             } catch (err) {
                 failures.push(`${converter.name}: ${(err.stderr || err.message || '').trim().split('\n').pop()}`);
             }
