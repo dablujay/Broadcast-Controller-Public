@@ -80,31 +80,77 @@ async function convertWithLibreOffice(execFile, soffice, inputPath, workDir) {
     await fs.rename(produced, path.join(workDir, 'out.pdf'));
 }
 
-const KEYNOTE_SCRIPT = `
+// Opens, exports and closes the deck. Launching and quitting Keynote happen outside this
+// script (see convertWithKeynote), so it only ever talks to a Keynote that is ready.
+const KEYNOTE_EXPORT_SCRIPT = `
 on run argv
     set inFile to POSIX file (item 1 of argv)
     set outFile to POSIX file (item 2 of argv)
-    set wasRunning to application "Keynote" is running
     tell application "Keynote"
         set theDoc to open inFile
         export theDoc to outFile as PDF
         close theDoc saving no
-        if not wasRunning then quit
     end tell
 end run`;
 
-// A cold-starting Keynote drops the first Apple Events ("Connection is invalid", -609 / -600),
-// so give it a moment and try again before calling the conversion a failure.
-async function convertWithKeynote(execFile, inputPath, workDir, { retryDelayMs = 2500 } = {}) {
-    const args = ['-e', KEYNOTE_SCRIPT, inputPath, path.join(workDir, 'out.pdf')];
-    for (let attempt = 0; ; attempt++) {
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+// Apple Event errors a starting (or just-launched) Keynote gives before it can take commands:
+// "Application isn't running" (-600), "Connection is invalid" (-609), timeouts (-1712).
+const isKeynoteStartupError = (err) => /\((-600|-609|-1712)\)/.test(err?.stderr || err?.message || '');
+
+async function isKeynoteRunning(execFile) {
+    try {
+        return (await run(execFile, 'osascript', ['-e', 'application "Keynote" is running'], { timeout: 10000 })).trim() === 'true';
+    } catch {
+        return false;
+    }
+}
+
+// Launching Keynote returns long before it will answer Apple Events, and a command sent in
+// that gap fails. Wait until it actually answers one, rather than guessing a delay.
+async function waitForKeynote(execFile, { timeoutMs = 90000, pollMs = 1000 } = {}) {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
         try {
-            await run(execFile, 'osascript', args);
+            await run(execFile, 'osascript', ['-e', 'tell application "Keynote" to count documents'], { timeout: 15000 });
             return;
         } catch (err) {
-            const transient = /\((-609|-600|-1712)\)/.test(err.stderr || err.message || '');
-            if (!transient || attempt >= 2) throw err;
-            await new Promise(resolve => setTimeout(resolve, retryDelayMs));
+            if (Date.now() >= deadline) throw err;
+            // Asking Keynote by name does not reliably launch it, and a Keynote that was still
+            // closing from a previous import just vanishes — so (re)open it whenever it's gone.
+            if (!(await isKeynoteRunning(execFile))) {
+                await run(execFile, 'open', ['-g', '-a', 'Keynote'], { timeout: 30000 }).catch(() => {});
+            }
+            await sleep(pollMs);
+        }
+    }
+}
+
+export async function convertWithKeynote(execFile, inputPath, workDir, { pollMs = 1000, retryDelayMs = 2000 } = {}) {
+    const wasRunning = await isKeynoteRunning(execFile);
+    try {
+        if (!wasRunning) {
+            // -g keeps it in the background so it doesn't take focus from the operator.
+            await run(execFile, 'open', ['-g', '-a', 'Keynote'], { timeout: 30000 });
+        }
+        await waitForKeynote(execFile, { pollMs });
+
+        const args = ['-e', KEYNOTE_EXPORT_SCRIPT, inputPath, path.join(workDir, 'out.pdf')];
+        for (let attempt = 0; ; attempt++) {
+            try {
+                await run(execFile, 'osascript', args);
+                return;
+            } catch (err) {
+                if (!isKeynoteStartupError(err) || attempt >= 2) throw err;
+                await sleep(retryDelayMs);
+                await waitForKeynote(execFile, { pollMs });
+            }
+        }
+    } finally {
+        // Leave Keynote as we found it: quit it only if this conversion started it.
+        if (!wasRunning) {
+            await run(execFile, 'osascript', ['-e', 'tell application "Keynote" to quit'], { timeout: 15000 }).catch(() => {});
         }
     }
 }

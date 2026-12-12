@@ -4,6 +4,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import {
     convertPresentationToPdf,
+    convertWithKeynote,
     fetchGoogleSlidesPdf,
     googleSlidesIdFromUrl,
     ImportError
@@ -93,4 +94,56 @@ test('fetchGoogleSlidesPdf explains sharing when the deck is private', async () 
 
 test('fetchGoogleSlidesPdf rejects ids that are not Google Slides ids', async () => {
     await assert.rejects(() => fetchGoogleSlidesPdf('../../etc', { fetchImpl: async () => response(200) }), (err) => err.status === 400);
+});
+
+// Fake execFile for osascript / open: Keynote starts closed, takes two polls to answer, then
+// converts. Records every command so the launch → wait → export → quit order can be checked.
+const fakeKeynote = ({ readyAfterPolls = 2, exportFailures = 0 } = {}) => {
+    const calls = [];
+    let polls = 0;
+    let launched = false;
+    let exportsLeftToFail = exportFailures;
+    const execFile = (file, args, _opts, cb) => {
+        const script = args.includes('-e') ? args[args.indexOf('-e') + 1] : '';
+        calls.push(file === 'open' ? 'launch' : script.includes('is running') ? 'is-running' : script.includes('count documents') ? 'poll' : script.includes('export theDoc') ? 'export' : script.includes('quit') ? 'quit' : 'other');
+        const fail = (msg) => cb(Object.assign(new Error(msg), { stderr: msg }), '', msg);
+        if (script.includes('is running')) return cb(null, launched ? 'true\n' : 'false\n', '');
+        if (file === 'open') {
+            launched = true;
+            return cb(null, '', '');
+        }
+        if (script.includes('count documents')) {
+            polls += 1;
+            return polls > readyAfterPolls ? cb(null, '0\n', '') : fail('execution error: Keynote got an error: Application isn’t running. (-600)');
+        }
+        if (script.includes('export theDoc')) {
+            if (exportsLeftToFail > 0) {
+                exportsLeftToFail -= 1;
+                return fail('execution error: Keynote got an error: Connection is invalid. (-609)');
+            }
+            fs.writeFile(args[args.length - 1], fakePdf).then(() => cb(null, '', ''));
+            return undefined;
+        }
+        return cb(null, '', '');
+    };
+    return { execFile, calls };
+};
+
+test('convertWithKeynote launches Keynote, waits until it answers, exports, then quits it', async () => {
+    const dir = await fs.mkdtemp(path.join((await import('os')).tmpdir(), 'bc-kn-'));
+    const { execFile, calls } = fakeKeynote({ readyAfterPolls: 2 });
+    await convertWithKeynote(execFile, path.join(dir, 'deck.pptx'), dir, { pollMs: 1, retryDelayMs: 1 });
+    assert.deepEqual(calls, ['is-running', 'launch', 'poll', 'is-running', 'poll', 'is-running', 'poll', 'export', 'quit']);
+    assert.equal(calls.filter(c => c === 'launch').length, 1);
+    assert.deepEqual(await fs.readFile(path.join(dir, 'out.pdf')), fakePdf);
+    await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('convertWithKeynote retries an export that hits a start-up error', async () => {
+    const dir = await fs.mkdtemp(path.join((await import('os')).tmpdir(), 'bc-kn-'));
+    const { execFile, calls } = fakeKeynote({ readyAfterPolls: 0, exportFailures: 1 });
+    await convertWithKeynote(execFile, path.join(dir, 'deck.pptx'), dir, { pollMs: 1, retryDelayMs: 1 });
+    assert.equal(calls.filter(c => c === 'export').length, 2);
+    assert.equal(calls.at(-1), 'quit');
+    await fs.rm(dir, { recursive: true, force: true });
 });
