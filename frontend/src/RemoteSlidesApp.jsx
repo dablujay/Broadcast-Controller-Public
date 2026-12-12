@@ -236,6 +236,12 @@ export default function RemoteSlidesApp() {
 
     const loadDeck = useCallback(async (item) => {
         if (!socket) return;
+        // Imported decks keep their slides on the desktop, so ask it to load this one.
+        if (item.mode === 'images' || !item.url) {
+            socket.emit('pres_library_load', { id: item.id });
+            setPanel(null);
+            return;
+        }
         // Library entries saved before short links were expanded can still hold a
         // canva.link URL, so the redirect hop has to happen here too.
         const resolved = await resolveDeckUrl(item.url || '');
@@ -245,7 +251,7 @@ export default function RemoteSlidesApp() {
         }
         const parsed = parseSourceUrl(resolved.url, normalizeSlideCount(item.totalSlides));
         if (!parsed?.state) return;
-        socket.emit('pres_update', parsed.state);
+        socket.emit('pres_update', { ...parsed.state, title: item.name || '' });
         setPanel(null);
     }, [socket]);
 
@@ -423,20 +429,16 @@ export default function RemoteSlidesApp() {
                                     <p className="text-xs text-slate-500">No saved decks. Save a deck on the main controller's Slides tab.</p>
                                 ) : (
                                     <div className="space-y-1.5">
-                                        {library.map(item => {
-                                            const isImageDeck = item.mode === 'images' || item.type === 'Image Deck';
-                                            return (
-                                                <button key={item.id} onClick={() => !isImageDeck && loadDeck(item)} disabled={isImageDeck}
-                                                    title={isImageDeck ? 'Image decks can only be loaded from the main controller' : undefined}
-                                                    className={`flex w-full items-center justify-between gap-3 rounded-lg px-3 py-3 text-left transition ${isImageDeck ? 'cursor-not-allowed bg-slate-500/5 opacity-50' : 'bg-slate-500/10 active:bg-slate-500/20'}`}>
-                                                    <div className="min-w-0">
-                                                        <div className="truncate text-sm font-semibold">{item.name}</div>
-                                                        <div className="text-[10px] text-slate-500">{getDeckType(item)} · {item.totalSlides || 1} slides{isImageDeck ? ' · controller only' : ''}</div>
-                                                    </div>
-                                                    <ChevronRight className="h-4 w-4 shrink-0 text-slate-500" />
-                                                </button>
-                                            );
-                                        })}
+                                        {library.map(item => (
+                                            <button key={item.id} onClick={() => loadDeck(item)}
+                                                className="flex w-full items-center justify-between gap-3 rounded-lg bg-slate-500/10 px-3 py-3 text-left transition active:bg-slate-500/20">
+                                                <div className="min-w-0">
+                                                    <div className="truncate text-sm font-semibold">{item.name}</div>
+                                                    <div className="text-[10px] text-slate-500">{getDeckType(item)} · {item.totalSlides || 1} slides</div>
+                                                </div>
+                                                <ChevronRight className="h-4 w-4 shrink-0 text-slate-500" />
+                                            </button>
+                                        ))}
                                     </div>
                                 )}
                             </>
