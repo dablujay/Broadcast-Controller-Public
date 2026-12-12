@@ -1247,6 +1247,14 @@ app.get('/fetch-google-sheet', requireLocalAuth, async (req, res) => {
 });
 
 // Anirdesh lyrics fetcher proxy
+//
+// Anirdesh's firewall resets connections that send a spoofed-but-incomplete browser
+// User-Agent (e.g. "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" with no
+// Chrome/Safari token), so identify honestly instead.
+const ANIRDESH_USER_AGENT = 'Broadcast Controller/1.0';
+const ANIRDESH_TIMEOUT_MS = 15000;
+const ANIRDESH_MAX_REDIRECTS = 5;
+
 app.get('/fetch-anirdesh', requireLocalAuth, (req, res) => {
     const anirdeshUrl = decodeURIComponent(req.query.url || '');
     if (!isAllowedHostname(anirdeshUrl, ['anirdesh.com'])) {
@@ -1254,19 +1262,26 @@ app.get('/fetch-anirdesh', requireLocalAuth, (req, res) => {
     }
     const options = {
         headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            'User-Agent': ANIRDESH_USER_AGENT,
             'Accept': 'text/html,application/xhtml+xml',
             'Accept-Language': 'gu,en;q=0.9'
         }
     };
-    const doFetch = (fetchUrl) => {
+    const doFetch = (fetchUrl, redirectsLeft) => {
         if (!isAllowedHostname(fetchUrl, ['anirdesh.com'])) {
             return res.status(400).send('Invalid Anirdesh redirect');
         }
-        https.get(fetchUrl, options, (response) => {
-            if (response.statusCode === 301 || response.statusCode === 302) {
+        const upstream = https.get(fetchUrl, options, (response) => {
+            const status = response.statusCode || 0;
+            if (status >= 300 && status < 400 && response.headers.location) {
+                response.resume();
+                if (redirectsLeft <= 0) return res.status(502).send('Too many redirects from Anirdesh');
                 const nextUrl = new URL(response.headers.location, fetchUrl).toString();
-                return doFetch(nextUrl);
+                return doFetch(nextUrl, redirectsLeft - 1);
+            }
+            if (status !== 200) {
+                response.resume();
+                return res.status(502).send(`Anirdesh returned HTTP ${status}`);
             }
             let data = '';
             response.setEncoding('utf8');
@@ -1281,11 +1296,13 @@ app.get('/fetch-anirdesh', requireLocalAuth, (req, res) => {
                 res.set('X-Content-Type-Options', 'nosniff');
                 res.send(data);
             });
-        }).on('error', (err) => {
-            res.status(500).send('Fetch error: ' + err.message);
+        });
+        upstream.setTimeout(ANIRDESH_TIMEOUT_MS, () => upstream.destroy(new Error('Timed out')));
+        upstream.on('error', (err) => {
+            if (!res.headersSent) res.status(502).send('Fetch error: ' + err.message);
         });
     };
-    doFetch(anirdeshUrl);
+    doFetch(anirdeshUrl, ANIRDESH_MAX_REDIRECTS);
 });
 
 // Anirdesh search proxy
@@ -1311,7 +1328,7 @@ app.get('/search-anirdesh', requireLocalAuth, (req, res) => {
         headers: {
             'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
             'Content-Length': Buffer.byteLength(postData),
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            'User-Agent': ANIRDESH_USER_AGENT,
             'Accept': 'application/json, text/javascript, */*',
             'Referer': 'https://www.anirdesh.com/kirtan/',
             'Origin': 'https://www.anirdesh.com'
@@ -1334,8 +1351,9 @@ app.get('/search-anirdesh', requireLocalAuth, (req, res) => {
         });
     });
 
+    proxyReq.setTimeout(ANIRDESH_TIMEOUT_MS, () => proxyReq.destroy(new Error('Timed out')));
     proxyReq.on('error', (err) => {
-        res.status(500).json({ error: 'true', text: 'Search error: ' + err.message });
+        if (!res.headersSent) res.status(502).json({ error: 'true', text: 'Search error: ' + err.message });
     });
 
     proxyReq.write(postData);
