@@ -1,18 +1,24 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
-    ArrowDown,
-    ArrowUp,
     Check,
+    ChevronDown,
     ChevronLeft,
     ChevronRight,
     ChevronsLeft,
     ChevronsRight,
-    Grid3x3,
-    GripVertical,
+    FileText,
+    Grid,
+    Images,
+    List,
+    LoaderCircle,
+    MoreHorizontal,
+    Palette,
     Pencil,
-    Play,
+    Plus,
+    Presentation,
+    RefreshCw,
     Search,
-    Square,
     Trash2,
     Upload,
     X
@@ -20,36 +26,147 @@ import {
 import { deferUntilIdle, readLocalStorageArraySafe, useDebouncedLocalStorageEffect } from '../utils/performance';
 import { EMPTY_PRESENTATION, getDeckType, isCanvaUrl, normalizeCanvaUrl, parseSourceUrl, resolveDeckUrl, slideImageUrl } from '../utils/presentation';
 import { deleteDeckImages, getDeckImages, putDeckImages } from '../utils/deckStore';
+import { authFetch } from '../auth.js';
 import LazyMount from './LazyMount';
 
 const LIBRARY_KEY = 'bc_pres_library_v1';
+const VIEW_KEY = 'bc_pres_view_v1';
+const THUMB_MAX_WIDTH = 320;
+const COVER_MAX_WIDTH = 240;
+
+const CONVERTIBLE_EXTENSIONS = ['ppt', 'pptx', 'pps', 'ppsx', 'pptm', 'key', 'odp'];
+const FILE_ACCEPT = ['.pdf', ...CONVERTIBLE_EXTENSIONS.map(ext => `.${ext}`), 'image/*'].join(',');
+
+const fileExt = (name = '') => (name.match(/\.([^.]+)$/)?.[1] || '').toLowerCase();
+const baseName = (name = '') => name.replace(/\.[^.]+$/, '').trim();
+const newId = () => Math.random().toString(36).slice(2, 11);
+const slideCountLabel = (n) => `${n} slide${Number(n) === 1 ? '' : 's'}`;
+
+// Older builds saved Google Slides / Canva decks as live links instead of imported slides.
+const isLiveLinkDeck = (item) => item.mode !== 'images' && item.type !== 'Image Deck' && Boolean(item.url);
+
+const deckLabel = (item) => {
+    const type = getDeckType(item);
+    if (type === 'Image Deck') return 'PDF / Images';
+    if (isLiveLinkDeck(item)) return `${type} (live link)`;
+    return type;
+};
+
+const deckIcon = (type) => {
+    if (type === 'Images') return Images;
+    if (type === 'PDF' || type === 'Image Deck') return FileText;
+    if (type === 'Canva') return Palette;
+    return Presentation;
+};
+
+const typeForFile = (ext) => {
+    if (ext === 'pdf') return 'PDF';
+    if (ext === 'key') return 'Keynote';
+    if (ext === 'odp') return 'OpenDocument';
+    return 'PowerPoint';
+};
+
+// ---- Image helpers (pure) ----
+
+const imageToCanvas = (img) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = img.naturalWidth || img.width;
+    canvas.height = img.naturalHeight || img.height;
+    canvas.getContext('2d').drawImage(img, 0, 0);
+    return canvas;
+};
+
+// Downscaled JPEG for slide grids and the remote's "All Slides" sheet, made once at import so
+// a 40-slide deck doesn't pull ~12MB of full slides to draw small tiles.
+const canvasThumbnail = (sourceCanvas, maxWidth = THUMB_MAX_WIDTH) => {
+    if (sourceCanvas.width <= maxWidth) return sourceCanvas.toDataURL('image/jpeg', 0.7);
+    const scale = maxWidth / sourceCanvas.width;
+    const thumbCanvas = document.createElement('canvas');
+    thumbCanvas.width = maxWidth;
+    thumbCanvas.height = Math.round(sourceCanvas.height * scale);
+    thumbCanvas.getContext('2d').drawImage(sourceCanvas, 0, 0, thumbCanvas.width, thumbCanvas.height);
+    return thumbCanvas.toDataURL('image/jpeg', 0.6);
+};
+
+const imageThumbnail = (dataUrl, maxWidth = THUMB_MAX_WIDTH) => new Promise((resolve) => {
+    if (!dataUrl) {
+        resolve('');
+        return;
+    }
+    const img = new Image();
+    img.onload = () => {
+        try {
+            resolve(canvasThumbnail(imageToCanvas(img), maxWidth));
+        } catch {
+            resolve(dataUrl);
+        }
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+});
+
+const readFileAsDataUrl = (file) => new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (evt) => resolve(evt.target.result);
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+});
+
+const errorFromResponse = async (response, fallback) => {
+    const data = await response.json().catch(() => ({}));
+    return new Error(data.error || fallback);
+};
 
 export default function PresentationPanel({ socket, isActive }) {
-    const [urlInput, setUrlInput] = useState('');
-    const [totalInput, setTotalInput] = useState('20');
-    const [status, setStatus] = useState('No presentation loaded');
-    const [isProcessing, setIsProcessing] = useState(false);
-    const [stagingImages, setStagingImages] = useState([]);
-    const [isStaging, setIsStaging] = useState(false);
-    const [selectedStagedIdx, setSelectedStagedIdx] = useState(0);
+    const [presState, setPresState] = useState(EMPTY_PRESENTATION);
     const [library, setLibrary] = useState([]);
-    const [libraryQuery, setLibraryQuery] = useState('');
-    const [newName, setNewName] = useState('');
-    const [isSaving, setIsSaving] = useState(false);
-    const [saveSource, setSaveSource] = useState('url');
-    const [saveWarning, setSaveWarning] = useState('');
+    const [search, setSearch] = useState('');
+    const [viewMode, setViewMode] = useState(() => {
+        try { return localStorage.getItem(VIEW_KEY) === 'grid' ? 'grid' : 'list'; } catch { return 'list'; }
+    });
+    const [notice, setNotice] = useState(null); // { tone: 'error' | 'info', text }
+
+    // The one deck folded open for browsing. Opening a deck never touches the output.
+    const [openId, setOpenId] = useState(null);
+    const [openThumbs, setOpenThumbs] = useState({ id: null, thumbs: [] });
+
+    const [addMenuOpen, setAddMenuOpen] = useState(false);
+    const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+    const [googleOpen, setGoogleOpen] = useState(false);
+    const [googleUrl, setGoogleUrl] = useState('');
+    const [googleError, setGoogleError] = useState('');
+
+    const [importing, setImporting] = useState('');
+    const [isDropActive, setIsDropActive] = useState(false);
     const [renamingId, setRenamingId] = useState(null);
     const [renameValue, setRenameValue] = useState('');
-    const [jumpInput, setJumpInput] = useState('');
-    const [presState, setPresState] = useState(EMPTY_PRESENTATION);
-    const [showAllSlides, setShowAllSlides] = useState(false);
+
+    // "Edit slides": reorder / remove slides of the open deck.
+    const [editSlides, setEditSlides] = useState(null);
+    const [draggedEditIdx, setDraggedEditIdx] = useState(null);
 
     const fileInputRef = useRef(null);
-    const activeTileRef = useRef(null);
+    const addMenuRef = useRef(null);
+    const moreMenuRef = useRef(null);
+    const liveTileRef = useRef(null);
+    const libraryRef = useRef(library);
+    libraryRef.current = library;
+
+    // The live controls render into the slot under the Live Preview (see App.jsx), where
+    // Media's controls go, so the buttons sit next to the picture they change.
+    const [dockEl, setDockEl] = useState(null);
+    useEffect(() => { setDockEl(document.getElementById('bc-media-dock')); }, []);
+
+    useEffect(() => {
+        try { localStorage.setItem(VIEW_KEY, viewMode); } catch { /* storage unavailable */ }
+    }, [viewMode]);
+
+    const isImporting = Boolean(importing);
+
+    // ---------------------------------------------------------------- library storage
 
     // Slide images live in IndexedDB (see utils/deckStore); localStorage holds metadata only.
-    // Any library saved by an older build still has its images inline, so move them across on
-    // load and drop them from the localStorage copy.
+    // Libraries saved by older builds still have images inline, so move them across on load.
     useEffect(() => deferUntilIdle(() => {
         const saved = readLocalStorageArraySafe(LIBRARY_KEY);
         setLibrary(saved);
@@ -66,16 +183,33 @@ export default function PresentationPanel({ socket, isActive }) {
             .catch(err => console.error('Could not migrate saved decks to the deck store:', err));
     }), []);
 
+    // Decks saved before covers existed get one made from their first slide, once.
+    const coverPassDone = useRef(false);
+    useEffect(() => {
+        if (coverPassDone.current || library.length === 0) return;
+        const missing = library.filter(item => !item.cover && !isLiveLinkDeck(item) && !item.images);
+        coverPassDone.current = true;
+        if (!missing.length) return;
+        (async () => {
+            const covers = {};
+            for (const item of missing) {
+                const stored = await getDeckImages(item.id);
+                const first = stored.thumbs[0] || stored.images[0];
+                if (first) covers[item.id] = await imageThumbnail(first, COVER_MAX_WIDTH);
+            }
+            if (Object.keys(covers).length) {
+                setLibrary(current => current.map(i => covers[i.id] ? { ...i, cover: covers[i.id] } : i));
+            }
+        })();
+    }, [library]);
+
     useDebouncedLocalStorageEffect(LIBRARY_KEY, library);
 
-    // Publish the saved-deck library so remotes (e.g. the slides remote) can list it.
-    // Image decks carry their full slide images locally/in localStorage, but those are
-    // stripped here — broadcasting them to every connected phone on each save/reconnect
-    // would ship megabytes of base64 over the socket just to render a library row.
+    // Publish the library so remotes (the slides remote) can list it — without images or covers.
     useEffect(() => {
         if (!socket) return;
         const publish = () => {
-            const lightweight = library.map(({ images: _images, ...rest }) => rest);
+            const lightweight = library.map(({ images: _images, thumbs: _thumbs, cover: _cover, ...rest }) => rest);
             socket.emit('pres_library_update', lightweight);
         };
         publish();
@@ -83,10 +217,7 @@ export default function PresentationPanel({ socket, isActive }) {
         return () => socket.off('connect', publish);
     }, [socket, library]);
 
-    const saveLibrary = (newLib) => {
-        setLibrary(newLib);
-    };
-
+    // Writes synchronously too, so a full quota is reported now instead of a deck vanishing later.
     const persistLibrarySafe = (newLib) => {
         try {
             localStorage.setItem(LIBRARY_KEY, JSON.stringify(newLib));
@@ -97,238 +228,227 @@ export default function PresentationPanel({ socket, isActive }) {
         }
     };
 
-    // Emits a *deck change* (new source, cleared, staged deck committed). Navigation
-    // and show/hide go through pres_goto/pres_set_showing instead — see `navigate`,
-    // `jumpToSlide`, `handleGoLive`/`handleTakeDown` below — so `pres_update` only
-    // fires when the deck itself changes. That distinction is what lets the server
-    // hand out a stable deck id and strip images from the payload sent to remotes.
+    // Names identify the on-air deck across controllers, so keep them unique.
+    const uniqueName = (wanted, ignoreId = null) => {
+        const base = (wanted || 'Untitled deck').trim().slice(0, 120) || 'Untitled deck';
+        const taken = new Set(libraryRef.current.filter(i => i.id !== ignoreId).map(i => i.name?.trim().toLowerCase()));
+        if (!taken.has(base.toLowerCase())) return base;
+        for (let n = 2; ; n++) {
+            const candidate = `${base} (${n})`;
+            if (!taken.has(candidate.toLowerCase())) return candidate;
+        }
+    };
+
+    // ---------------------------------------------------------------- deck state
+
+    // Emits a *deck change*. Navigation and show/hide go through pres_goto / pres_set_showing,
+    // so pres_update only fires when the deck itself changes (the server's deck id depends on it).
     const emitState = useCallback((newState) => {
         if (!socket) return;
         socket.emit('pres_update', newState);
     }, [socket]);
 
-    const handleLoadUrlWithData = useCallback(async (url, total) => {
-        // canva.link short links only become a real design URL after a server-side
-        // redirect hop; every other link comes back unchanged.
-        const resolved = await resolveDeckUrl(url);
-        if (resolved.error) {
-            setStatus(resolved.error);
-            alert(resolved.error);
-            return;
-        }
-        const parsed = parseSourceUrl(resolved.url, total);
-        if (!parsed) return;
-        if (parsed.error) {
-            setStatus(parsed.error);
-            alert(parsed.error);
-            return;
-        }
-        setIsStaging(false);
-        setStagingImages([]);
-        setSelectedStagedIdx(0);
-        setJumpInput('1');
-        setStatus(parsed.status);
-        setPresState(parsed.state);
-        emitState(parsed.state);
+    const applyDeck = useCallback((nextState) => {
+        setPresState(nextState);
+        emitState(nextState);
     }, [emitState]);
 
-    const handleLoadUrl = () => handleLoadUrlWithData(urlInput, totalInput);
-
-    const addToLibrary = () => {
-        const url = urlInput.trim();
-        if (!url) {
-            alert('Please paste a URL first.');
-            return;
-        }
-        setSaveWarning('');
-        setSaveSource('url');
-        setIsSaving(true);
-        setNewName('');
-    };
-
-    const addStagedToLibrary = () => {
-        if (!stagingImages.length) return;
-        setSaveWarning('');
-        setSaveSource('images');
-        setIsSaving(true);
-        setNewName('');
-    };
-
-    const confirmSave = async () => {
-        const name = newName.trim();
-        if (!name) return;
-
-        if (saveSource === 'images') {
-            if (!stagingImages.length) return;
-            const duplicate = library.find(item => item.name?.trim().toLowerCase() === name.toLowerCase());
-            if (duplicate) {
-                setSaveWarning(`Already saved as "${duplicate.name}".`);
-                return;
-            }
-
-            const id = Math.random().toString(36).slice(2, 11);
-            // Images go to IndexedDB; only metadata is kept in localStorage, which is what
-            // keeps a large deck from blowing the ~5MB quota and silently disappearing.
-            try {
-                await putDeckImages(id, {
-                    images: stagingImages.map(img => img.src),
-                    thumbs: stagingImages.map(img => img.thumb || img.src)
-                });
-            } catch (err) {
-                console.error('Failed to store deck slides:', err);
-                setSaveWarning('Could not save the slides for this deck. Try again, or save fewer slides.');
-                return;
-            }
-
-            const newItem = {
-                id,
-                name,
-                type: 'Image Deck',
-                mode: 'images',
-                totalSlides: stagingImages.length
-            };
-            const newLib = [...library, newItem];
-            if (!persistLibrarySafe(newLib)) {
-                await deleteDeckImages(id);
-                setSaveWarning('Storage is full — delete an old saved presentation or save fewer slides.');
-                return;
-            }
-            saveLibrary(newLib);
-            setIsSaving(false);
-            setNewName('');
-            setSaveWarning('');
-            return;
-        }
-
-        const url = urlInput.trim();
-        if (!url) return;
-
-        // Expand a short link before it goes into the library, so loading that deck
-        // later is a local operation instead of another round trip to Canva.
-        const resolved = await resolveDeckUrl(url);
-        if (resolved.error) {
-            setSaveWarning(resolved.error);
-            return;
-        }
-        const normalizedUrl = isCanvaUrl(resolved.url) ? normalizeCanvaUrl(resolved.url) : resolved.url;
-        const duplicate = library.find(item => (
-            item.name?.trim().toLowerCase() === name.toLowerCase() ||
-            item.url?.trim() === normalizedUrl ||
-            item.url?.trim() === url
-        ));
-
-        if (duplicate) {
-            setSaveWarning(`Already saved as "${duplicate.name}".`);
-            return;
-        }
-
-        const newItem = {
-            id: Math.random().toString(36).slice(2, 11),
-            name,
-            url: normalizedUrl,
-            totalSlides: totalInput,
-            type: getDeckType(normalizedUrl)
+    useEffect(() => {
+        if (!socket) return;
+        const handlePresentationUpdate = (state) => {
+            if (!state) return;
+            setPresState({ ...EMPTY_PRESENTATION, ...state });
         };
-        const newLib = [...library, newItem];
-        if (!persistLibrarySafe(newLib)) {
-            setSaveWarning('Storage is full — delete an old saved presentation and try again.');
+        const handleRejected = (payload) => setNotice({ tone: 'error', text: payload?.error || 'The deck could not be loaded.' });
+        socket.on('pres_update', handlePresentationUpdate);
+        socket.on('pres_update_rejected', handleRejected);
+        return () => {
+            socket.off('pres_update', handlePresentationUpdate);
+            socket.off('pres_update_rejected', handleRejected);
+        };
+    }, [socket]);
+
+    const hasSlides = presState.mode !== 'none' && presState.totalSlides > 0;
+    const isLive = hasSlides && presState.showing;
+    const liveItem = hasSlides && presState.title ? library.find(i => i.name === presState.title) : null;
+    const liveDeckName = presState.title || (presState.mode === 'images' ? 'Imported slides' : presState.isCanva ? 'Canva' : 'Google Slides');
+    const atFirst = presState.currentIdx <= 0;
+    const atLast = presState.currentIdx >= presState.totalSlides - 1;
+    const openItem = openId ? library.find(i => i.id === openId) || null : null;
+
+    const imageDeckState = (images, thumbs, title, extra = {}) => ({
+        ...EMPTY_PRESENTATION,
+        images,
+        thumbs,
+        mode: 'images',
+        currentIdx: 0,
+        totalSlides: images.length,
+        title,
+        ...extra
+    });
+
+    // The open deck's slide pictures come from local storage, never from the output — that is
+    // what lets the operator look through deck B while deck A stays on air untouched.
+    useEffect(() => {
+        if (!openItem || isLiveLinkDeck(openItem)) return undefined;
+        let cancelled = false;
+        getDeckImages(openItem.id).then(stored => {
+            if (cancelled) return;
+            const thumbs = stored.images.map((src, i) => stored.thumbs[i] || src);
+            setOpenThumbs({ id: openItem.id, thumbs });
+        });
+        return () => { cancelled = true; };
+        // totalSlides is in the deps so an edit or a Google update refreshes the tiles.
+    }, [openItem?.id, openItem?.totalSlides]); // eslint-disable-line react-hooks/exhaustive-deps
+
+    const toggleOpen = (item) => {
+        setEditSlides(null);
+        setOpenId(current => (current === item.id ? null : item.id));
+    };
+
+    // ---------------------------------------------------------------- going on air
+
+    // Clicking a slide is the only way onto air. If it belongs to the deck that's already up,
+    // this is a cut within it; otherwise that deck replaces the current one at this slide.
+    // Set while a click is swapping in another deck (reading its slides takes a moment), so an
+    // arrow-key press in that gap can't move the outgoing deck instead.
+    const switchingRef = useRef(false);
+
+    const takeSlide = async (item, index) => {
+        if (!socket) return;
+        setNotice(null);
+        if (liveItem?.id !== item.id) {
+            switchingRef.current = true;
+            try {
+                await switchToDeck(item, index);
+            } finally {
+                switchingRef.current = false;
+            }
             return;
         }
-        saveLibrary(newLib);
-        setIsSaving(false);
-        setNewName('');
-        setSaveWarning('');
+
+        setPresState(prev => ({ ...prev, currentIdx: index, showing: true }));
+        if (index !== presState.currentIdx) socket.emit('pres_goto', { index });
+        if (!presState.showing) socket.emit('pres_set_showing', true);
     };
 
-    const cancelSave = () => {
-        setIsSaving(false);
-        setNewName('');
-        setSaveWarning('');
-    };
-
-    const removeFromLibrary = (id) => {
-        if (!confirm('Are you sure you want to delete this presentation?')) return;
-        saveLibrary(library.filter(item => item.id !== id));
-        // Drop the slides too, or they stay in IndexedDB forever with nothing referencing them.
-        deleteDeckImages(id);
-    };
-
-    const renameLibraryItem = (id) => {
-        const item = library.find(i => i.id === id);
-        if (!item) return;
-        setRenamingId(id);
-        setRenameValue(item.name);
-    };
-
-    const confirmRename = () => {
-        const nextName = renameValue.trim();
-        if (!nextName) return;
-        saveLibrary(library.map(i => i.id === renamingId ? { ...i, name: nextName } : i));
-        setRenamingId(null);
-        setRenameValue('');
-    };
-
-    const cancelRename = () => {
-        setRenamingId(null);
-        setRenameValue('');
-    };
-
-    const loadFromLibrary = async (item) => {
-        if (item.mode === 'images' || item.type === 'Image Deck') {
-            setIsStaging(false);
-            setStagingImages([]);
-            setSelectedStagedIdx(0);
-            setJumpInput('1');
-            setStatus('Loading deck…');
-
-            // `item.images` is only present for a deck that hasn't been migrated out of
-            // localStorage yet; otherwise the slides come from the deck store.
-            const stored = item.images?.length
-                ? { images: item.images, thumbs: item.thumbs || [] }
-                : await getDeckImages(item.id);
-
-            if (!stored.images.length) {
-                setStatus('That deck has no saved slides. Re-import the PDF or images.');
+    const switchToDeck = async (item, index) => {
+        if (isLiveLinkDeck(item)) {
+            const resolved = await resolveDeckUrl(item.url);
+            const parsed = resolved.error ? { error: resolved.error } : parseSourceUrl(isCanvaUrl(resolved.url) ? normalizeCanvaUrl(resolved.url) : resolved.url, item.totalSlides);
+            if (!parsed || parsed.error) {
+                setNotice({ tone: 'error', text: parsed?.error || 'That link could not be loaded.' });
                 return;
             }
-
-            const nextState = {
-                ...EMPTY_PRESENTATION,
-                images: stored.images,
-                // Decks saved before thumbnails existed have no `thumbs` — the slide
-                // endpoint already falls back to the full image when one is missing.
-                thumbs: stored.thumbs,
-                mode: 'images',
-                currentIdx: 0,
-                totalSlides: stored.images.length
-            };
-            setStatus(`Image deck loaded (${nextState.totalSlides} slides) from library. Preview is ready.`);
-            setPresState(nextState);
-            emitState(nextState);
+            applyDeck({ ...parsed.state, title: item.name, currentIdx: parsed.state.isCanva ? 0 : index, showing: true });
             return;
         }
 
-        const url = isCanvaUrl(item.url) ? normalizeCanvaUrl(item.url) : item.url;
-        setUrlInput(url || '');
-        setTotalInput(String(item.totalSlides || '20'));
-        await handleLoadUrlWithData(url || '', item.totalSlides);
+        const stored = item.images?.length ? { images: item.images, thumbs: item.thumbs || [] } : await getDeckImages(item.id);
+        if (!stored.images.length) {
+            setNotice({ tone: 'error', text: `“${item.name}” has no saved slides. Import the file again.` });
+            return;
+        }
+        applyDeck(imageDeckState(stored.images, stored.thumbs, item.name, {
+            currentIdx: Math.min(index, stored.images.length - 1),
+            showing: true
+        }));
     };
 
-    const filteredLibrary = useMemo(() => {
-        const query = libraryQuery.trim().toLowerCase();
-        if (!query) return library;
-        return library.filter(item => (
-            item.name?.toLowerCase().includes(query) ||
-            item.url?.toLowerCase().includes(query) ||
-            getDeckType(item).toLowerCase().includes(query)
-        ));
-    }, [library, libraryQuery]);
+    // A paired remote picked a deck; the slides only exist here, so load it on its behalf.
+    // The remote has its own show/hide button, so this loads without going on air.
+    const loadForRemoteRef = useRef(null);
+    loadForRemoteRef.current = async (item) => {
+        if (isLiveLinkDeck(item)) {
+            const resolved = await resolveDeckUrl(item.url);
+            const parsed = resolved.error ? null : parseSourceUrl(isCanvaUrl(resolved.url) ? normalizeCanvaUrl(resolved.url) : resolved.url, item.totalSlides);
+            if (parsed?.state) applyDeck({ ...parsed.state, title: item.name });
+            return;
+        }
+        const stored = await getDeckImages(item.id);
+        if (stored.images.length) applyDeck(imageDeckState(stored.images, stored.thumbs, item.name));
+    };
+    useEffect(() => {
+        if (!socket) return;
+        const handle = (payload) => {
+            const item = libraryRef.current.find(i => i.id === payload?.id);
+            if (item) loadForRemoteRef.current(item);
+        };
+        socket.on('pres_library_load', handle);
+        return () => socket.off('pres_library_load', handle);
+    }, [socket]);
 
-    // pdf.js is bundled, not fetched from a CDN at runtime. The old loader injected a <script>
-    // from cdnjs with no integrity check, which is arbitrary code execution in an Electron
-    // renderer if that CDN is ever compromised — and it made PDF import fail outright on a
-    // venue rig with no internet, which is the normal state for an isolated broadcast LAN.
-    // Loaded lazily so the ~1MB renderer stays out of the initial control-window bundle.
+    // Navigation is server-authoritative: emit an absolute index via pres_goto and let the
+    // pres_update echo reconcile. The local write is purely optimistic.
+    const navigate = useCallback((direction) => {
+        if (!socket || switchingRef.current) return;
+
+        // Canva owns its own slide position — next/prev become a keystroke posted into the
+        // embed on the output window; first/last have no equivalent.
+        if (presState.isCanva) {
+            if (direction === 'next' || direction === 'prev') socket.emit('pres_canva_nav', direction);
+            return;
+        }
+
+        setPresState(prev => {
+            if (prev.totalSlides === 0) return prev;
+            let newIdx = prev.currentIdx;
+            if (direction === 'next') newIdx += 1;
+            else if (direction === 'prev') newIdx -= 1;
+            else if (direction === 'first') newIdx = 0;
+            else if (direction === 'last') newIdx = prev.totalSlides - 1;
+            else return prev;
+
+            newIdx = Math.max(0, Math.min(newIdx, prev.totalSlides - 1));
+            if (newIdx === prev.currentIdx) return prev;
+
+            socket.emit('pres_goto', { index: newIdx });
+            return { ...prev, currentIdx: newIdx };
+        });
+    }, [socket, presState.isCanva]);
+
+    // Arrow keys, Space and the clicker always drive the deck that's up, whichever deck is
+    // folded open for browsing.
+    useEffect(() => {
+        const handleKeyDown = (e) => {
+            if (!isActive || editSlides) return;
+            if (e.metaKey || e.ctrlKey || e.altKey) return;
+            const tag = e.target.tagName;
+            if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target.isContentEditable) return;
+
+            if (e.key === 'ArrowRight' || e.key === 'PageDown' || e.code === 'Space') {
+                e.preventDefault();
+                navigate('next');
+            } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+                e.preventDefault();
+                navigate('prev');
+            } else if (e.key === 'Home') {
+                e.preventDefault();
+                navigate('first');
+            } else if (e.key === 'End') {
+                e.preventDefault();
+                navigate('last');
+            }
+        };
+        window.addEventListener('keydown', handleKeyDown);
+        return () => window.removeEventListener('keydown', handleKeyDown);
+    }, [isActive, navigate, editSlides]);
+
+    // The only way off air, like Media's Stop & Clear.
+    const clearOutput = () => {
+        applyDeck(EMPTY_PRESENTATION);
+    };
+
+    // Keep the on-air slide's tile in view as the deck advances.
+    useEffect(() => {
+        if (!isActive || editSlides) return;
+        liveTileRef.current?.scrollIntoView({ block: 'nearest' });
+    }, [isActive, editSlides, presState.currentIdx, presState.deckId, openId]);
+
+    // ---------------------------------------------------------------- import
+
+    // pdf.js is bundled, not fetched from a CDN (no integrity check in an Electron renderer, and
+    // venue rigs are often offline). Loaded lazily to keep ~1MB out of the first bundle.
     const pdfjsPromiseRef = useRef(null);
     const loadPdfJs = () => {
         if (!pdfjsPromiseRef.current) {
@@ -346,822 +466,787 @@ export default function PresentationPanel({ socket, isActive }) {
         return pdfjsPromiseRef.current;
     };
 
-    const resetFileInput = () => {
-        if (fileInputRef.current) fileInputRef.current.value = '';
+    // PDF bytes → slide images at ~1080p, plus the document's own title if it has one.
+    const pdfToSlides = async (data, label) => {
+        setImporting(`Opening ${label}…`);
+        const pdfjsLib = await loadPdfJs();
+        const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(data) });
+        const doc = await loadingTask.promise;
+        const meta = await doc.getMetadata().catch(() => null);
+        const slides = [];
+        for (let i = 1; i <= doc.numPages; i++) {
+            setImporting(`Preparing ${label} — slide ${i} of ${doc.numPages}`);
+            const page = await doc.getPage(i);
+            const base = page.getViewport({ scale: 1 });
+            // Aim for 1920px wide: sharp on a 1080p output without bloating storage.
+            const viewport = page.getViewport({ scale: Math.min(4, Math.max(1, 1920 / base.width)) });
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.round(viewport.width);
+            canvas.height = Math.round(viewport.height);
+            await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+            slides.push({ src: canvas.toDataURL('image/jpeg', 0.85), thumb: canvasThumbnail(canvas) });
+            page.cleanup();
+        }
+        // Frees the worker's copy of the document (PDFDocumentProxy has no destroy in pdf.js 6).
+        loadingTask.destroy?.();
+        if (!slides.length) throw new Error(`${label} has no slides.`);
+        return { slides, title: (meta?.info?.Title || '').trim() };
     };
 
-    const THUMB_MAX_WIDTH = 320;
-
-    // Downscaled JPEG for the "All Slides" grid on the remote, generated once at
-    // ingest so a 40-slide deck doesn't mean pulling ~12MB of full-resolution
-    // slides just to render ~120px tiles. Reuses the canvas already produced by
-    // PDF rendering below; sharp/jimp aren't dependencies of this project and
-    // pulling one in for a background-thumbnail pass isn't worth the native-module
-    // build story it drags along (see rebuild:ndi:* in package.json).
-    const canvasThumbnail = (sourceCanvas, maxWidth = THUMB_MAX_WIDTH) => {
-        if (sourceCanvas.width <= maxWidth) return sourceCanvas.toDataURL('image/jpeg', 0.7);
-        const scale = maxWidth / sourceCanvas.width;
-        const thumbCanvas = document.createElement('canvas');
-        thumbCanvas.width = maxWidth;
-        thumbCanvas.height = Math.round(sourceCanvas.height * scale);
-        thumbCanvas.getContext('2d').drawImage(sourceCanvas, 0, 0, thumbCanvas.width, thumbCanvas.height);
-        return thumbCanvas.toDataURL('image/jpeg', 0.6);
-    };
-
-    // Same idea for uploaded images, which only exist as a data URL (no canvas yet)
-    // until this decodes one to draw the scaled-down version.
-    const imageThumbnail = (dataUrl, maxWidth = THUMB_MAX_WIDTH) => new Promise((resolve) => {
-        const img = new Image();
-        img.onload = () => {
-            try {
-                resolve(canvasThumbnail(imageToCanvas(img), maxWidth));
-            } catch {
-                resolve(dataUrl); // last resort: never smaller a fallback than the source itself
-            }
+    const saveDeckToLibrary = async ({ id = newId(), name, type, slides, sourceUrl }) => {
+        const images = slides.map(s => s.src);
+        const thumbs = slides.map(s => s.thumb || s.src);
+        // Images go to IndexedDB; only metadata (plus a small cover) goes to localStorage.
+        await putDeckImages(id, { images, thumbs });
+        const item = {
+            id,
+            name,
+            type,
+            mode: 'images',
+            totalSlides: images.length,
+            cover: await imageThumbnail(thumbs[0], COVER_MAX_WIDTH),
+            addedAt: Date.now(),
+            ...(sourceUrl ? { sourceUrl } : {})
         };
-        img.onerror = () => resolve(dataUrl);
-        img.src = dataUrl;
-    });
-
-    const imageToCanvas = (img) => {
-        const canvas = document.createElement('canvas');
-        canvas.width = img.naturalWidth || img.width;
-        canvas.height = img.naturalHeight || img.height;
-        canvas.getContext('2d').drawImage(img, 0, 0);
-        return canvas;
+        const current = libraryRef.current;
+        const exists = current.some(i => i.id === id);
+        const newLib = exists
+            ? current.map(i => i.id === id ? { ...i, ...item, name: i.name, addedAt: i.addedAt || item.addedAt, url: undefined } : i)
+            : [...current, item];
+        if (!persistLibrarySafe(newLib)) {
+            if (!exists) await deleteDeckImages(id);
+            throw new Error('Storage is full — delete an old deck and try again.');
+        }
+        libraryRef.current = newLib;
+        setLibrary(newLib);
+        if (openId === id) setOpenThumbs({ id, thumbs });
+        return { item: newLib.find(i => i.id === id), images, thumbs };
     };
 
-    const handleFileUpload = async (e) => {
-        const files = Array.from(e.target.files || []);
-        if (!files.length) return;
+    // A deck that's on air was changed (edited, or updated from Google): put the new slides up
+    // in place, on the same slide number where it still exists, without dropping off air.
+    const replaceLiveDeck = (saved) => {
+        if (liveItem?.id !== saved.item.id) return;
+        applyDeck(imageDeckState(saved.images, saved.thumbs, saved.item.name, {
+            currentIdx: Math.min(presState.currentIdx, saved.images.length - 1),
+            showing: presState.showing
+        }));
+    };
 
-        setStatus('Processing local slides...');
-        setIsProcessing(true);
-        setIsStaging(false);
-        setStagingImages([]);
-        setSelectedStagedIdx(0);
+    const importFiles = async (fileList) => {
+        const files = Array.from(fileList || []);
+        if (fileInputRef.current) fileInputRef.current.value = '';
+        if (!files.length || isImporting) return;
+        setNotice(null);
+        setAddMenuOpen(false);
 
-        const file = files[0];
-        const ext = file.name.split('.').pop().toLowerCase();
+        const documents = files.filter(f => f.type === 'application/pdf' || fileExt(f.name) === 'pdf' || CONVERTIBLE_EXTENSIONS.includes(fileExt(f.name)));
+        const images = files.filter(f => f.type.startsWith('image/'));
+        const skipped = files.length - documents.length - images.length;
 
-        if (ext === 'pdf') {
-            try {
-                setStatus('Loading PDF renderer...');
-                const pdfjsLib = await loadPdfJs();
-
-                const buffer = await file.arrayBuffer();
-                const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(buffer) }).promise;
-                const newStaging = [];
-
-                for (let i = 1; i <= pdf.numPages; i++) {
-                    const page = await pdf.getPage(i);
-                    const viewport = page.getViewport({ scale: 1.5 });
-                    const canvas = document.createElement('canvas');
-                    const context = canvas.getContext('2d');
-                    canvas.height = viewport.height;
-                    canvas.width = viewport.width;
-                    await page.render({ canvasContext: context, viewport }).promise;
-                    newStaging.push({
-                        id: Math.random().toString(36).slice(2),
-                        src: canvas.toDataURL('image/jpeg', 0.82),
-                        thumb: canvasThumbnail(canvas),
-                        name: `${file.name} page ${i}`
-                    });
-                    setStatus(`Rendering PDF page ${i}/${pdf.numPages}...`);
-                }
-
-                if (!newStaging.length) {
-                    setStatus('PDF did not contain renderable pages.');
-                    return;
-                }
-
-                setStatus(`PDF staged (${pdf.numPages} pages). Arrange, then preview loaded.`);
-                setStagingImages(newStaging);
-                setIsStaging(true);
-            } catch (err) {
-                console.error(err);
-                setStatus('Error parsing PDF. Check the file and try again.');
-                alert('Error parsing PDF. Check the file and try again.');
-                resetFileInput();
-            } finally {
-                setIsProcessing(false);
-            }
+        if (!documents.length && !images.length) {
+            setNotice({ tone: 'error', text: 'Those files can’t be used as slides. Import a PowerPoint, Keynote or PDF file, or images.' });
             return;
         }
 
+        const added = [];
+        const errors = [];
         try {
-            const imageFiles = files.filter(f => f.type.startsWith('image/'));
-            if (!imageFiles.length) {
-                setStatus('Unsupported file type. Upload a PDF or images.');
-                alert('Unsupported file type. Upload a PDF or images.');
-                resetFileInput();
-                return;
+            for (const file of documents) {
+                const ext = fileExt(file.name);
+                const label = `“${file.name}”`;
+                try {
+                    let pdfData;
+                    if (ext === 'pdf') {
+                        pdfData = await file.arrayBuffer();
+                    } else {
+                        setImporting(`Converting ${label}… this can take a minute`);
+                        const response = await authFetch(`/api/presentation/convert?name=${encodeURIComponent(file.name)}`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/octet-stream' },
+                            body: file
+                        });
+                        if (!response.ok) throw await errorFromResponse(response, `Couldn’t convert ${file.name}.`);
+                        pdfData = await response.arrayBuffer();
+                    }
+                    const { slides } = await pdfToSlides(pdfData, label);
+                    const saved = await saveDeckToLibrary({ name: uniqueName(baseName(file.name)), type: typeForFile(ext), slides });
+                    added.push(saved.item.name);
+                } catch (err) {
+                    console.error(err);
+                    errors.push(err.message || `Couldn’t import ${file.name}.`);
+                }
             }
 
-            const loaded = await Promise.all(imageFiles.map(fileToRead => new Promise((resolve, reject) => {
-                const reader = new FileReader();
-                reader.onload = async (evt) => {
-                    const src = evt.target.result;
-                    resolve({
-                        id: Math.random().toString(36).slice(2),
-                        src,
-                        thumb: await imageThumbnail(src),
-                        name: fileToRead.name
-                    });
-                };
-                reader.onerror = reject;
-                reader.readAsDataURL(fileToRead);
-            })));
+            if (images.length) {
+                try {
+                    const sorted = [...images].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+                    const slides = [];
+                    for (let i = 0; i < sorted.length; i++) {
+                        setImporting(`Adding image ${i + 1} of ${sorted.length}`);
+                        const src = await readFileAsDataUrl(sorted[i]);
+                        slides.push({ src, thumb: await imageThumbnail(src) });
+                    }
+                    const name = sorted.length === 1 ? baseName(sorted[0].name) : `${baseName(sorted[0].name)} + ${sorted.length - 1} more`;
+                    const saved = await saveDeckToLibrary({ name: uniqueName(name), type: 'Images', slides });
+                    added.push(saved.item.name);
+                } catch (err) {
+                    console.error(err);
+                    errors.push(err.message || 'Couldn’t import those images.');
+                }
+            }
+        } finally {
+            setImporting('');
+        }
 
-            loaded.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
-            setStatus(`Images staged (${loaded.length}). Arrange, then preview loaded.`);
-            setStagingImages(loaded);
-            setIsStaging(true);
+        if (skipped > 0) errors.push(`${skipped} file${skipped === 1 ? ' was' : 's were'} skipped because ${skipped === 1 ? 'it isn’t' : 'they aren’t'} a presentation, PDF or image.`);
+        // New decks arrive folded; nothing goes on air.
+        if (errors.length) setNotice({ tone: 'error', text: errors.join(' ') });
+        else if (added.length) setNotice({ tone: 'info', text: added.length === 1 ? `Added “${added[0]}”.` : `Added ${added.length} presentations.` });
+    };
+
+    const fetchGoogleSlides = async (rawUrl) => {
+        const resolved = await resolveDeckUrl(rawUrl);
+        const url = resolved.url || rawUrl;
+        if (isCanvaUrl(url)) {
+            throw new Error('Canva links can’t be controlled slide by slide. In Canva, choose Share → Download → PDF (or PowerPoint), then import the file.');
+        }
+        const parsed = parseSourceUrl(url, 1);
+        if (!parsed || parsed.error || !parsed.state?.slideId) {
+            throw new Error('That isn’t a Google Slides link. Copy the link from the deck’s Share button or the address bar.');
+        }
+        setImporting('Downloading from Google Slides…');
+        const response = await authFetch(`/api/presentation/google-pdf?id=${encodeURIComponent(parsed.state.slideId)}`);
+        if (!response.ok) throw await errorFromResponse(response, 'Couldn’t download that deck from Google Slides.');
+        return { pdf: await response.arrayBuffer(), sourceUrl: url };
+    };
+
+    const importGoogle = async () => {
+        const rawUrl = googleUrl.trim();
+        if (!rawUrl) {
+            setGoogleError('Paste a Google Slides link.');
+            return;
+        }
+        setGoogleError('');
+        setNotice(null);
+        try {
+            const { pdf, sourceUrl } = await fetchGoogleSlides(rawUrl);
+            const { slides, title } = await pdfToSlides(pdf, 'the deck');
+            const saved = await saveDeckToLibrary({ name: uniqueName(title || 'Google Slides deck'), type: 'Google Slides', slides, sourceUrl });
+            setGoogleOpen(false);
+            setGoogleUrl('');
+            setNotice({ tone: 'info', text: `Added “${saved.item.name}”.` });
         } catch (err) {
             console.error(err);
-            setStatus('Error loading images. Check the files and try again.');
-            alert('Error loading images. Check the files and try again.');
-            resetFileInput();
+            setGoogleError(err.message || 'Couldn’t import that deck.');
         } finally {
-            setIsProcessing(false);
+            setImporting('');
         }
     };
 
-    const commitStagedImages = () => {
-        if (!stagingImages.length) {
-            setStatus('No staged slides to preview.');
-            return;
+    // Re-download a Google deck after it's been edited (or turn an old live-link Google deck
+    // into imported slides), keeping its name and place in the library.
+    const refreshFromGoogle = async (item) => {
+        const source = item?.sourceUrl || (isLiveLinkDeck(item) && !isCanvaUrl(item.url) ? item.url : '');
+        if (!source || isImporting) return;
+        setNotice(null);
+        try {
+            const { pdf } = await fetchGoogleSlides(source);
+            const { slides } = await pdfToSlides(pdf, `“${item.name}”`);
+            const saved = await saveDeckToLibrary({ id: item.id, name: item.name, type: 'Google Slides', slides, sourceUrl: source });
+            replaceLiveDeck(saved);
+            setNotice({ tone: 'info', text: `“${item.name}” is up to date (${slideCountLabel(saved.images.length)}).` });
+        } catch (err) {
+            console.error(err);
+            setNotice({ tone: 'error', text: err.message || 'Couldn’t update that deck.' });
+        } finally {
+            setImporting('');
         }
-
-        const srcs = stagingImages.map(img => img.src);
-        const nextState = {
-            ...EMPTY_PRESENTATION,
-            images: srcs,
-            thumbs: stagingImages.map(img => img.thumb || img.src),
-            mode: 'images',
-            currentIdx: 0,
-            totalSlides: srcs.length
-        };
-        setPresState(nextState);
-        emitState(nextState);
-        setJumpInput('1');
-        setIsStaging(false);
-        setStagingImages([]);
-        setSelectedStagedIdx(0);
-        setStatus(`Image deck loaded (${srcs.length} slides). Preview is ready.`);
     };
 
-    const moveStagedImage = (idx, direction) => {
-        const targetIdx = idx + direction;
-        if (targetIdx < 0 || targetIdx >= stagingImages.length) return;
-        const newImages = [...stagingImages];
-        const [item] = newImages.splice(idx, 1);
-        newImages.splice(targetIdx, 0, item);
-        setStagingImages(newImages);
-        setSelectedStagedIdx(targetIdx);
-    };
-
-    const removeStagedImage = (idx) => {
-        const newImages = stagingImages.filter((_, itemIdx) => itemIdx !== idx);
-        setStagingImages(newImages);
-        setSelectedStagedIdx(Math.max(0, Math.min(idx, newImages.length - 1)));
-        if (!newImages.length) setStatus('All staged slides removed.');
-    };
-
-    const handleDragStart = (e, idx) => {
-        e.dataTransfer.setData('text/plain', String(idx));
-        e.dataTransfer.effectAllowed = 'move';
-    };
-
-    const handleDrop = (e, targetIdx) => {
-        e.preventDefault();
-        const sourceIdx = parseInt(e.dataTransfer.getData('text/plain'), 10);
-        if (Number.isNaN(sourceIdx) || sourceIdx === targetIdx) return;
-
-        const newImages = [...stagingImages];
-        const [draggedItem] = newImages.splice(sourceIdx, 1);
-        newImages.splice(targetIdx, 0, draggedItem);
-        setStagingImages(newImages);
-        setSelectedStagedIdx(targetIdx);
-    };
-
-    const handleDragOver = (e) => {
-        e.preventDefault();
-        e.dataTransfer.dropEffect = 'move';
-    };
-
-    const cancelStaging = () => {
-        setIsStaging(false);
-        setStagingImages([]);
-        setSelectedStagedIdx(0);
-        setStatus('Cancelled staging.');
-        resetFileInput();
-    };
-
-    // Navigation is server-authoritative: emit an absolute index via pres_goto and
-    // let the pres_update echo (below) reconcile state, same as the slides remote.
-    // The local setPresState here is purely optimistic, for zero-latency button feel.
-    const navigate = useCallback((direction) => {
-        if (!socket) return;
-
-        // Canva owns its own slide position — the app has no index to move and no way
-        // to read one back. next/prev become a keystroke posted into the embed on the
-        // output window; first/last and jump have no equivalent and stay disabled.
-        if (presState.isCanva) {
-            if (direction === 'next' || direction === 'prev') socket.emit('pres_canva_nav', direction);
-            return;
+    // Files dragged anywhere onto the library import. Reordering slides is also a drag, so only
+    // react when the drag actually carries files.
+    const dragHasFiles = (e) => Array.from(e.dataTransfer?.types || []).includes('Files');
+    const dropProps = {
+        onDragEnter: (e) => { if (dragHasFiles(e)) { e.preventDefault(); setIsDropActive(true); } },
+        onDragOver: (e) => { if (dragHasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; setIsDropActive(true); } },
+        onDragLeave: (e) => { if (!e.currentTarget.contains(e.relatedTarget)) setIsDropActive(false); },
+        onDrop: (e) => {
+            if (!dragHasFiles(e)) return;
+            e.preventDefault();
+            setIsDropActive(false);
+            importFiles(e.dataTransfer.files);
         }
+    };
 
-        setPresState(prev => {
-            if (prev.totalSlides === 0) return prev;
-            let newIdx = prev.currentIdx;
+    // ---------------------------------------------------------------- library actions
 
-            if (direction === 'next') newIdx += 1;
-            else if (direction === 'prev') newIdx -= 1;
-            else if (direction === 'first') newIdx = 0;
-            else if (direction === 'last') newIdx = prev.totalSlides - 1;
-            else return prev;
+    const removeFromLibrary = (item) => {
+        const onAir = liveItem?.id === item.id && isLive;
+        if (!confirm(onAir
+            ? `“${item.name}” is on air. Delete it anyway? It stays on air until you press Clear.`
+            : `Delete “${item.name}” from the library? This can’t be undone.`)) return;
+        setLibrary(current => current.filter(i => i.id !== item.id));
+        deleteDeckImages(item.id);
+        if (openId === item.id) setOpenId(null);
+    };
 
-            newIdx = Math.max(0, Math.min(newIdx, prev.totalSlides - 1));
-            if (newIdx === prev.currentIdx) return prev;
+    const clearLibrary = () => {
+        setMoreMenuOpen(false);
+        if (!library.length) return;
+        if (!confirm(`Delete all ${library.length} presentations from the library? This can’t be undone.`)) return;
+        library.forEach(item => deleteDeckImages(item.id));
+        setLibrary([]);
+        setOpenId(null);
+    };
 
-            socket.emit('pres_goto', { index: newIdx });
-            setJumpInput(String(newIdx + 1));
-            return { ...prev, currentIdx: newIdx };
+    const startRename = (item) => {
+        setRenamingId(item.id);
+        setRenameValue(item.name);
+    };
+
+    const commitRename = () => {
+        const item = library.find(i => i.id === renamingId);
+        setRenamingId(null);
+        if (!item) return;
+        const trimmed = renameValue.trim();
+        if (!trimmed || trimmed === item.name) return;
+        const nextName = uniqueName(trimmed, item.id);
+        setLibrary(current => current.map(i => i.id === item.id ? { ...i, name: nextName } : i));
+        // The on-air deck is matched by name, so keep its title in step.
+        if (hasSlides && presState.title === item.name) {
+            const nextState = { ...presState, title: nextName };
+            setPresState(nextState);
+            emitState(nextState);
+        }
+    };
+
+    const filteredLibrary = useMemo(() => {
+        const query = search.trim().toLowerCase();
+        if (!query) return library;
+        return library.filter(item => item.name?.toLowerCase().includes(query) || deckLabel(item).toLowerCase().includes(query));
+    }, [library, search]);
+
+    // ---------------------------------------------------------------- edit slides
+
+    const startEditing = async (item) => {
+        const stored = await getDeckImages(item.id);
+        setEditSlides(stored.images.map((src, i) => ({ key: `${i}-${newId()}`, src, thumb: stored.thumbs[i] || src })));
+    };
+
+    const moveEdit = (from, to) => {
+        if (!editSlides || to < 0 || to >= editSlides.length || from === to) return;
+        setEditSlides(current => {
+            const next = [...current];
+            const [item] = next.splice(from, 1);
+            next.splice(to, 0, item);
+            return next;
         });
-    }, [socket, presState.isCanva]);
-
-    // Absolute jump, shared by the Jump box and the All Slides grid. Same
-    // server-authoritative contract as `navigate`: emit the index, let the
-    // pres_update echo reconcile, and keep the local write purely optimistic.
-    // Canva has no index to jump to, so it is excluded here as it is there.
-    const goToIndex = useCallback((rawIndex) => {
-        if (!socket || !presState.totalSlides || presState.isCanva) return;
-        const targetIdx = Math.max(0, Math.min(rawIndex, presState.totalSlides - 1));
-        setPresState(prev => ({ ...prev, currentIdx: targetIdx }));
-        socket.emit('pres_goto', { index: targetIdx });
-        setJumpInput(String(targetIdx + 1));
-    }, [socket, presState.totalSlides, presState.isCanva]);
-
-    const jumpToSlide = () => {
-        const target = parseInt(jumpInput, 10);
-        if (!Number.isFinite(target)) return;
-        goToIndex(target - 1);
     };
 
-    // pres_nav (from the graphics window's own keyboard handler) is now applied
-    // server-side and comes back through the pres_update listener below, same as
-    // any other client's navigation — no local listener needed.
+    const saveEdits = async (item) => {
+        if (!editSlides) return;
+        if (!editSlides.length) {
+            setNotice({ tone: 'error', text: 'A presentation needs at least one slide. To remove the whole thing, delete it instead.' });
+            return;
+        }
+        try {
+            const saved = await saveDeckToLibrary({ id: item.id, name: item.name, type: item.type, slides: editSlides, sourceUrl: item.sourceUrl });
+            replaceLiveDeck(saved);
+            setEditSlides(null);
+        } catch (err) {
+            setNotice({ tone: 'error', text: err.message || 'Couldn’t save the changes.' });
+        }
+    };
 
+    // Menus close on outside click / Escape, as on the Media page.
     useEffect(() => {
-        if (!socket) return;
-
-        const handlePresentationUpdate = (state) => {
-            if (!state) return;
-            setPresState({ ...EMPTY_PRESENTATION, ...state });
-            setJumpInput(state.mode !== 'none' && state.totalSlides > 0 ? String((state.currentIdx || 0) + 1) : '');
-            if (state.mode === 'none') {
-                setStatus('Presentation stopped and cleared.');
-            } else if (state.showing) {
-                setStatus('Presentation is live on graphics output.');
-            }
+        if (!addMenuOpen && !moreMenuOpen) return undefined;
+        const onPointerDown = (e) => {
+            if (addMenuRef.current && !addMenuRef.current.contains(e.target)) setAddMenuOpen(false);
+            if (moreMenuRef.current && !moreMenuRef.current.contains(e.target)) setMoreMenuOpen(false);
         };
-
-        socket.on('pres_update', handlePresentationUpdate);
-        return () => socket.off('pres_update', handlePresentationUpdate);
-    }, [socket]);
-
-    useEffect(() => {
-        const handleKeyDown = (e) => {
-            if (!isActive) return;
-            if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
-
-            if (e.key === 'ArrowRight' || e.key === 'PageDown' || e.code === 'Space') {
-                e.preventDefault();
-                navigate('next');
-            } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
-                e.preventDefault();
-                navigate('prev');
-            } else if (e.key === 'Home') {
-                e.preventDefault();
-                navigate('first');
-            } else if (e.key === 'End') {
-                e.preventDefault();
-                navigate('last');
-            }
+        const onKeyDown = (e) => { if (e.key === 'Escape') { setAddMenuOpen(false); setMoreMenuOpen(false); } };
+        document.addEventListener('mousedown', onPointerDown);
+        document.addEventListener('keydown', onKeyDown);
+        return () => {
+            document.removeEventListener('mousedown', onPointerDown);
+            document.removeEventListener('keydown', onKeyDown);
         };
+    }, [addMenuOpen, moreMenuOpen]);
 
-        window.addEventListener('keydown', handleKeyDown);
-        return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [isActive, navigate]);
+    // ---------------------------------------------------------------- output-side rendering
 
-    const handleGoLive = () => {
-        if (!presState.totalSlides || !socket) return;
-        setPresState(prev => ({ ...prev, showing: true }));
-        socket.emit('pres_set_showing', true);
-        setStatus('Presentation is live on graphics output.');
+    // The on-air deck's slides, for the controls box. Prefers the cacheable HTTP endpoint —
+    // required on /remote, where the server sends `images: []`.
+    const renderLiveSlide = (index) => {
+        if (index < 0 || index >= presState.totalSlides) return null;
+        if (presState.mode === 'images') {
+            const src = presState.deckId
+                ? slideImageUrl(index, presState.deckId, { w: THUMB_MAX_WIDTH })
+                : (presState.thumbs?.[index] || presState.images[index] || '');
+            return src ? <img src={src} alt={`Slide ${index + 1}`} decoding="async" className="absolute inset-0 h-full w-full object-contain" /> : null;
+        }
+        const src = presState.isCanva ? presState.baseUrl : presState.baseUrl + (index + 1);
+        return <iframe src={src} title={`Slide ${index + 1}`} tabIndex={-1} className="pointer-events-none absolute left-0 top-0 h-[1000%] w-[1000%] origin-top-left scale-[0.1] border-none" />;
     };
 
-    const handleTakeDown = () => {
-        if (!socket) return;
-        setPresState(prev => ({ ...prev, showing: false }));
-        socket.emit('pres_set_showing', false);
-        setStatus('Presentation taken down. Deck remains loaded.');
+    // ---------------------------------------------------------------- shared styles (match Media)
+
+    const addMenuItemClass = 'flex w-full flex-col items-start rounded-lg px-3 py-2.5 text-left text-sm font-semibold text-slate-800 transition hover:bg-indigo-600/10 dark:text-slate-100';
+    const roundButtonClass = 'flex h-11 w-11 flex-none items-center justify-center rounded-full border border-slate-300 text-slate-700 transition hover:border-indigo-500 hover:text-indigo-500 active:scale-95 disabled:opacity-40 disabled:hover:border-slate-300 disabled:hover:text-slate-700 dark:border-slate-700 dark:text-slate-200';
+    const smallIconButton = 'flex h-9 w-9 flex-none items-center justify-center rounded-lg text-slate-500 transition hover:bg-slate-500/10 hover:text-slate-900 active:scale-95 disabled:opacity-30 disabled:hover:bg-transparent dark:hover:text-white';
+    const cardActionClass = 'rounded bg-black/70 p-1 text-white shadow transition hover:bg-indigo-600';
+    const outlineButton = 'flex h-8 items-center gap-1.5 rounded-lg border border-slate-300 px-2.5 text-xs font-medium text-slate-600 transition hover:border-slate-400 hover:text-slate-900 disabled:opacity-40 dark:border-slate-700 dark:text-slate-300 dark:hover:text-white';
+
+    const onAirTag = (text) => <span className="whitespace-nowrap rounded bg-red-600 px-2 py-0.5 text-[11px] font-bold tracking-wider text-white">{text}</span>;
+    const deckStatus = (item) => {
+        if (liveItem?.id !== item.id) return null;
+        if (presState.isCanva) return onAirTag(isLive ? 'ON AIR' : 'READY');
+        return isLive
+            ? onAirTag(`ON AIR · ${presState.currentIdx + 1}`)
+            : <span className="whitespace-nowrap rounded bg-amber-500/20 px-2 py-0.5 text-[11px] font-bold tracking-wider text-amber-700 dark:text-amber-300">READY · {presState.currentIdx + 1}</span>;
     };
 
-    const handleStop = () => {
-        setPresState(EMPTY_PRESENTATION);
-        emitState(EMPTY_PRESENTATION);
-        setJumpInput('');
-        setStatus('Presentation stopped and cleared.');
-        resetFileInput();
-    };
+    // ---------------------------------------------------------------- controls box (under Live Preview)
 
-    const hasSlides = presState.mode !== 'none' && presState.totalSlides > 0;
-    const isLive = hasSlides && presState.showing;
-    const deckType = presState.mode === 'images' ? 'Image Deck' : presState.isCanva ? 'Canva' : presState.mode === 'url' ? 'Google Slides' : 'None';
-    // Canva owns its own slide position, so there is no index to grid up or jump
-    // to — the same reason the Jump box and first/last are unavailable for it.
-    const canPickSlide = hasSlides && !presState.isCanva;
-
-    const slideIndexes = useMemo(
-        () => (canPickSlide ? Array.from({ length: presState.totalSlides }, (_, i) => i) : []),
-        [canPickSlide, presState.totalSlides]
-    );
-
-    // Keep the live slide's tile in view — opening the grid on slide 60 of an 80
-    // slide deck should not land the operator at slide 1 with a scroll to do.
-    useEffect(() => {
-        if (!showAllSlides) return;
-        activeTileRef.current?.scrollIntoView({ block: 'nearest' });
-    }, [showAllSlides, presState.currentIdx, presState.deckId]);
-
-    const getIframeSrcForIndex = (index) => {
-        if (presState.mode !== 'url' || !hasSlides || presState.isCanva) return '';
-        if (index < 0 || index >= presState.totalSlides) return '';
-        return presState.baseUrl + (index + 1);
-    };
-
-    const getIframeSrc = (offset) => {
-        if (presState.mode !== 'url' || !hasSlides) return '';
-        if (presState.isCanva) return offset === 0 ? presState.baseUrl : '';
-        return getIframeSrcForIndex(presState.currentIdx + offset);
-    };
-
-    // Prefers the cacheable HTTP endpoint over the inline images array. This is
-    // required, not just a nicety: this panel also renders on /remote, where the
-    // server now sends a stripped `images: []` (see the room split in server.js),
-    // so falling back to `presState.images` there would leave every preview
-    // blank. On the desktop it's a bonus — one fewer multi-MB base64 decode.
-    // `opts.w` asks for the ~320px grid thumbnail instead of the full slide; only
-    // the All Slides tiles set it, since those are the only ones small enough that
-    // the difference matters and not the ones that go on air.
-    const getImageSrcForIndex = (index, opts = {}) => {
-        if (presState.mode !== 'images' || !hasSlides) return '';
-        if (index < 0 || index >= presState.totalSlides) return '';
-        if (presState.deckId) return slideImageUrl(index, presState.deckId, opts);
-        // No deck id yet — a locally committed deck in the gap before the server
-        // echoes pres_update back. The inline copies are still in hand here.
-        if (opts.w && presState.thumbs?.[index]) return presState.thumbs[index];
-        return presState.images[index] || '';
-    };
-
-    const getImageSrc = (offset) => getImageSrcForIndex(presState.currentIdx + offset);
-
-    const renderPreview = (offset, label, isPrimary = false) => {
-        const imageSrc = getImageSrc(offset);
-        const iframeSrc = getIframeSrc(offset);
-        const unavailable = !hasSlides || (offset !== 0 && presState.isCanva) || (presState.currentIdx + offset < 0) || (presState.currentIdx + offset >= presState.totalSlides);
-
-        return (
-            <div className="space-y-2">
-                <span className="text-[10px] font-bold text-slate-500 dark:text-slate-500 uppercase tracking-widest">{label}</span>
-                <div className={`aspect-video bg-black rounded-lg overflow-hidden relative ${isPrimary ? 'border-2 border-emerald-500' : 'border border-slate-300 dark:border-slate-700'}`}>
-                    {presState.mode === 'images' && imageSrc && <img src={imageSrc} alt={label} decoding="async" className="w-full h-full object-contain" />}
-                    {presState.mode === 'url' && iframeSrc && <iframe src={iframeSrc} className="absolute top-0 left-0 w-[1000%] h-[1000%] origin-top-left scale-[0.1] pointer-events-none border-none" title={label}></iframe>}
-                    {unavailable && (
-                        <div className="absolute inset-0 flex items-center justify-center text-slate-700 dark:text-slate-600 text-[10px] uppercase font-bold tracking-widest">
-                            {hasSlides ? 'End' : 'No Signal'}
-                        </div>
+    const renderDock = () => {
+        if (!isActive && !hasSlides) return null;
+        const thumbBox = (index, label, highlight) => (
+            <div className="min-w-0">
+                <p className="mb-1 text-[10px] font-bold uppercase tracking-widest text-slate-500">{label}</p>
+                <div className={`relative aspect-video overflow-hidden rounded-md bg-black ${highlight ? (isLive ? 'ring-2 ring-red-500' : 'ring-2 ring-amber-500') : 'ring-1 ring-slate-300 dark:ring-slate-700'}`}>
+                    {index < presState.totalSlides ? renderLiveSlide(index) : (
+                        <span className="absolute inset-0 flex items-center justify-center text-[10px] font-bold uppercase tracking-widest text-slate-500">End</span>
                     )}
                 </div>
             </div>
         );
+        const pill = isLive
+            ? <span className="rounded bg-red-600 px-2 py-0.5 text-[10px] font-bold tracking-wider text-white">ON AIR</span>
+            : hasSlides
+                ? <span className="rounded bg-amber-500 px-2 py-0.5 text-[10px] font-bold tracking-wider text-black">READY</span>
+                : <span className="rounded bg-slate-500/15 px-2 py-0.5 text-[10px] font-bold tracking-wider text-slate-500">NOTHING ON AIR</span>;
+
+        return (
+            <section aria-label="Slide controls" className={`surface rounded-lg p-3 ${isLive ? 'ring-2 ring-red-500/40' : ''}`}>
+                <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-xs font-bold uppercase tracking-widest text-slate-500">Slide Controls</h3>
+                    {pill}
+                </div>
+
+                {!hasSlides ? (
+                    <p className="mt-2 text-sm text-slate-500">Open a presentation and click a slide to put it on air.</p>
+                ) : (
+                    <>
+                        <p className="mt-2 truncate text-sm font-semibold text-slate-800 dark:text-slate-100" title={liveDeckName}>{liveDeckName}</p>
+                        <p className="text-xs text-slate-500">
+                            {presState.isCanva ? 'Canva keeps track of its own slides' : `Slide ${presState.currentIdx + 1} of ${presState.totalSlides}`}
+                        </p>
+
+                        {!presState.isCanva && (
+                            <div className="mt-3 grid grid-cols-2 gap-2">
+                                {thumbBox(presState.currentIdx, isLive ? 'On air' : 'Current', true)}
+                                {thumbBox(presState.currentIdx + 1, 'Up next', false)}
+                            </div>
+                        )}
+
+                        <div className="mt-3 flex items-center justify-center gap-2">
+                            <button onClick={() => navigate('first')} disabled={presState.isCanva || atFirst} aria-label="First slide" title="First slide (Home)" className={smallIconButton}><ChevronsLeft className="h-5 w-5" /></button>
+                            <button onClick={() => navigate('prev')} disabled={!presState.isCanva && atFirst} aria-label="Previous slide" title="Previous slide (←)" className={roundButtonClass}><ChevronLeft className="h-5 w-5" /></button>
+                            <button onClick={() => navigate('next')} disabled={!presState.isCanva && atLast} aria-label="Next slide" title="Next slide (→ or Space)"
+                                className="flex h-14 w-14 flex-none items-center justify-center rounded-full bg-slate-900 text-white shadow transition hover:bg-indigo-600 active:scale-95 disabled:opacity-30 disabled:hover:bg-slate-900 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-indigo-400 dark:disabled:hover:bg-slate-100">
+                                <ChevronRight className="h-7 w-7" />
+                            </button>
+                            <button onClick={() => navigate('last')} disabled={presState.isCanva || atLast} aria-label="Last slide" title="Last slide (End)" className={smallIconButton}><ChevronsRight className="h-5 w-5" /></button>
+                        </div>
+                    </>
+                )}
+
+                <button onClick={clearOutput} disabled={!hasSlides}
+                    className="mt-3 h-10 w-full rounded-lg border border-red-600/40 bg-red-600/10 text-xs font-bold uppercase tracking-wider text-red-600 transition hover:bg-red-600 hover:text-white disabled:opacity-40 disabled:hover:bg-red-600/10 disabled:hover:text-red-600">
+                    Clear
+                </button>
+            </section>
+        );
     };
 
-    return (
-        <div className="space-y-4 block">
-            <div className="grid grid-cols-1 2xl:grid-cols-[minmax(320px,0.95fr)_minmax(420px,1.35fr)_minmax(280px,0.8fr)] gap-4 items-start">
-                <section className="space-y-4">
-                    <h4 className="text-md font-medium text-slate-800 dark:text-slate-200">Source</h4>
-                    <div className="surface space-y-3 rounded-lg p-3">
-                        <div className="space-y-1.5">
-                            <div className="flex justify-between items-end gap-3">
-                                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300">Google Slides / Canva URL</label>
-                                <span className="text-[10px] text-slate-400 italic text-right">Canva: paste the public share link (Share → Copy link), set to "Anyone with the link"</span>
-                            </div>
-                            <div className="flex flex-col sm:flex-row gap-2">
-                                <input
-                                    type="text"
-                                    value={urlInput}
-                                    onChange={e => setUrlInput(e.target.value)}
-                                    placeholder="Paste a Google Slides or Canva link..."
-                                    className="control-field flex-1 px-4 py-2"
-                                />
-                                <button onClick={handleLoadUrl} disabled={isProcessing} className="bg-indigo-600 hover:bg-indigo-500 text-white px-4 py-2 rounded-lg font-medium transition active:scale-95 disabled:opacity-40">
-                                    Preview Loaded
-                                </button>
-                                <button onClick={addToLibrary} disabled={isProcessing} className="control-button-muted px-4 py-2 font-medium active:scale-95 disabled:opacity-40" title="Save to Library">
-                                    Save
-                                </button>
-                            </div>
-                        </div>
+    // ---------------------------------------------------------------- open deck (fold-out)
 
-                        {isSaving && saveSource === 'url' && (
-                            <div className="space-y-2 border-b section-rule pb-3 pt-2">
-                                <label className="block text-[10px] font-bold text-indigo-400 uppercase tracking-widest">Name your presentation</label>
-                                <div className="flex gap-2">
-                                    <input
-                                        type="text"
-                                        autoFocus
-                                        value={newName}
-                                        onChange={e => {
-                                            setNewName(e.target.value);
-                                            setSaveWarning('');
-                                        }}
-                                        placeholder="e.g. Morning Service Deck"
-                                        className="control-field flex-1 border-indigo-500/50 px-3 py-1.5 text-sm focus:ring-1 focus:ring-indigo-500"
-                                        onKeyDown={e => {
-                                            if (e.key === 'Enter') confirmSave();
-                                            if (e.key === 'Escape') cancelSave();
-                                        }}
-                                    />
-                                    <button onClick={confirmSave} className="bg-indigo-600 hover:bg-indigo-500 text-white px-3 py-1.5 rounded-lg text-xs font-bold transition" title="Confirm save">
-                                        <Check size={15} />
+    const renderOpenSlides = (item) => {
+        const isLiveDeck = liveItem?.id === item.id;
+        const linkDeck = isLiveLinkDeck(item);
+        const isCanvaLink = linkDeck && isCanvaUrl(item.url);
+        const canEdit = !linkDeck;
+        const canUpdate = Boolean(item.sourceUrl) || (linkDeck && !isCanvaLink);
+        const thumbs = openThumbs.id === item.id ? openThumbs.thumbs : null;
+        const count = linkDeck ? (isCanvaLink ? 1 : Number(item.totalSlides) || 1) : (thumbs?.length ?? item.totalSlides ?? 0);
+        const tileGrid = 'grid grid-cols-[repeat(auto-fill,minmax(130px,1fr))] gap-2';
+
+        const linkSlideSrc = (index) => {
+            if (isCanvaLink) return normalizeCanvaUrl(item.url);
+            const parsed = parseSourceUrl(item.url, item.totalSlides);
+            return parsed?.state?.baseUrl ? parsed.state.baseUrl + (index + 1) : '';
+        };
+
+        return (
+            <div className="space-y-2 px-1 pb-1 pt-2" onClick={e => e.stopPropagation()}>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs text-slate-500">
+                        {editSlides
+                            ? 'Drag slides to reorder them. Hover a slide to move or remove it.'
+                            : isLiveDeck && isLive
+                                ? 'This presentation is on air. Click a slide to cut to it.'
+                                : 'Click a slide to put it on air.'}
+                    </p>
+                    <div className="flex items-center gap-2">
+                        {editSlides ? (
+                            <>
+                                <button onClick={() => setEditSlides(null)} className={outlineButton}>Cancel</button>
+                                <button onClick={() => saveEdits(item)} className="flex h-8 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 text-xs font-semibold text-white transition hover:bg-indigo-500"><Check className="h-3.5 w-3.5" /> Save changes</button>
+                            </>
+                        ) : (
+                            <>
+                                {canUpdate && (
+                                    <button onClick={() => refreshFromGoogle(item)} disabled={isImporting} className={outlineButton} title={linkDeck ? 'Copy every slide in, so the app can show and pick them' : 'Pull in changes made in Google Slides'}>
+                                        <RefreshCw className="h-3.5 w-3.5" /> {linkDeck ? 'Import slides from Google' : 'Update from Google'}
                                     </button>
-                                    <button onClick={cancelSave} className="text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 px-2 transition" title="Cancel save">
-                                        <X size={15} />
-                                    </button>
-                                </div>
-                                {saveWarning && <div className="text-[10px] text-amber-500 font-medium">{saveWarning}</div>}
-                            </div>
+                                )}
+                                {canEdit && <button onClick={() => startEditing(item)} className={outlineButton}><Pencil className="h-3.5 w-3.5" /> Edit slides</button>}
+                            </>
                         )}
-
-                        <div className="pt-2 space-y-2">
-                            <div className="flex items-center justify-between gap-2">
-                                <h5 className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">Presentation Library</h5>
-                                <div className="relative w-36">
-                                    <Search size={12} className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-400" />
-                                    <input
-                                        type="search"
-                                        value={libraryQuery}
-                                        onChange={e => setLibraryQuery(e.target.value)}
-                                        placeholder="Search"
-                                        className="control-field w-full rounded-md py-1 pl-7 pr-2 text-[11px] focus:ring-1 focus:ring-indigo-500"
-                                    />
-                                </div>
-                            </div>
-                            {library.length > 0 ? (
-                                <div className="grid grid-cols-1 gap-2 max-h-52 overflow-y-auto pr-1">
-                                    {filteredLibrary.map((item) => (
-                                        <div key={item.id} className="surface-muted group flex items-center justify-between gap-2 rounded-lg p-2 transition hover:border-indigo-500/50">
-                                            {renamingId === item.id ? (
-                                                <div className="flex-1 flex items-center gap-2">
-                                                    <input
-                                                        type="text"
-                                                        autoFocus
-                                                        value={renameValue}
-                                                        onChange={e => setRenameValue(e.target.value)}
-                                                        className="control-field flex-1 border-indigo-500 px-2 py-1 text-xs"
-                                                        onKeyDown={e => {
-                                                            if (e.key === 'Enter') confirmRename();
-                                                            if (e.key === 'Escape') cancelRename();
-                                                        }}
-                                                    />
-                                                    <button onClick={confirmRename} className="p-1 text-indigo-500 hover:bg-indigo-500/10 rounded" title="Done"><Check size={14} /></button>
-                                                    <button onClick={cancelRename} className="p-1 text-slate-500 hover:bg-slate-500/10 rounded" title="Cancel"><X size={14} /></button>
-                                                </div>
-                                            ) : (
-                                                <>
-                                                    <button className="flex-1 min-w-0 text-left" onClick={() => loadFromLibrary(item)} title="Load presentation">
-                                                        <div className="text-xs font-semibold text-slate-800 dark:text-slate-200 truncate">{item.name}</div>
-                                                        <div className="text-[10px] text-slate-500 truncate">{getDeckType(item)} · {item.totalSlides || 1} slide{Number(item.totalSlides) === 1 ? '' : 's'}</div>
-                                                    </button>
-                                                    <div className="flex items-center gap-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition">
-                                                        <button onClick={() => renameLibraryItem(item.id)} className="p-1 hover:bg-slate-200 dark:hover:bg-slate-700 rounded text-slate-500 dark:text-slate-300" title="Rename">
-                                                            <Pencil size={14} />
-                                                        </button>
-                                                        <button onClick={() => removeFromLibrary(item.id)} className="p-1 hover:bg-red-500/20 rounded text-red-500" title="Delete">
-                                                            <Trash2 size={14} />
-                                                        </button>
-                                                    </div>
-                                                </>
-                                            )}
-                                        </div>
-                                    ))}
-                                    {filteredLibrary.length === 0 && <div className="text-[10px] text-slate-400 italic py-2 px-1">No saved presentations match the search.</div>}
-                                </div>
-                            ) : (
-                                <div className="text-[10px] text-slate-400 italic py-2 px-1">No saved presentations. Paste a URL and save it here.</div>
-                            )}
-                        </div>
-
-                        <div className="flex items-center justify-center py-1">
-                            <span className="text-slate-600 text-[10px] font-bold uppercase tracking-[0.2em]">OR</span>
-                        </div>
-
-                        <div className="space-y-1.5">
-                            <div className="flex justify-between items-center gap-3">
-                                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300">Local PDF / Images</label>
-                                <span className="text-[9px] text-slate-500 uppercase font-bold tracking-widest text-right">PDF pages or multiple images</span>
-                            </div>
-                            <input
-                                type="file"
-                                ref={fileInputRef}
-                                accept=".pdf,image/*"
-                                multiple
-                                onChange={handleFileUpload}
-                                disabled={isProcessing}
-                                className="control-field block w-full cursor-pointer p-1 text-sm file:mr-4 file:rounded-lg file:border-0 file:bg-blue-600 file:px-4 file:py-2 file:text-sm file:font-semibold file:text-white hover:file:bg-blue-700 disabled:opacity-50"
-                            />
-                        </div>
-
-                        <div className="pt-2 flex items-center justify-between gap-3">
-                            <div className="space-y-1">
-                                <label className="block text-[10px] font-bold text-slate-500 uppercase">URL Slide Count</label>
-                                <input
-                                    type="number"
-                                    min="1"
-                                    value={totalInput}
-                                    onChange={e => setTotalInput(e.target.value)}
-                                    className="control-field w-24 rounded px-2 py-1 text-xs"
-                                />
-                            </div>
-                            <div className="text-xs text-slate-500 dark:text-slate-500 italic text-right">{status}</div>
-                        </div>
                     </div>
-                </section>
+                </div>
 
-                <section className="space-y-4">
-                    <div className="flex items-center justify-between gap-2">
-                        <h4 className="text-md font-medium text-slate-800 dark:text-slate-200">Preview</h4>
-                        <div className="flex items-center gap-2">
-                            <button
-                                onClick={() => setShowAllSlides(v => !v)}
-                                disabled={!canPickSlide}
-                                title={presState.isCanva ? 'Canva decks have no slide index — export to PDF for slide picking' : 'Show every slide in this deck and click one to cut to it'}
-                                className={`flex items-center gap-1.5 rounded-md px-2 py-1 text-[10px] font-bold uppercase tracking-widest transition active:scale-95 disabled:opacity-30 ${showAllSlides ? 'bg-indigo-600 text-white' : 'control-button-muted'}`}
+                {isCanvaLink && !editSlides && (
+                    <p className="rounded-lg bg-purple-500/10 px-3 py-2 text-xs leading-relaxed text-purple-700 dark:text-purple-300">
+                        This is an old Canva link. Canva runs its own viewer, so the app can’t see or pick its slides. In Canva, choose Share → Download → PDF, then import that file for full control.
+                    </p>
+                )}
+
+                {editSlides ? (
+                    <div className={tileGrid}>
+                        {editSlides.map((slide, idx) => (
+                            <div
+                                key={slide.key}
+                                draggable
+                                onDragStart={(e) => { setDraggedEditIdx(idx); e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', String(idx)); }}
+                                onDragEnd={() => setDraggedEditIdx(null)}
+                                onDragOver={(e) => { if (draggedEditIdx !== null) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; } }}
+                                onDrop={(e) => { if (draggedEditIdx === null) return; e.preventDefault(); moveEdit(draggedEditIdx, idx); setDraggedEditIdx(null); }}
+                                className={`group relative aspect-video cursor-grab overflow-hidden rounded-lg bg-black ring-1 ring-slate-300 active:cursor-grabbing dark:ring-slate-700 ${draggedEditIdx === idx ? 'opacity-40' : ''}`}
                             >
-                                <Grid3x3 size={12} /> All Slides
-                            </button>
-                            <div className={`px-2 py-1 rounded-md text-[10px] font-bold uppercase tracking-widest ${isLive ? 'bg-emerald-500/15 text-emerald-500' : hasSlides ? 'bg-amber-500/15 text-amber-500' : 'bg-slate-500/15 text-slate-500'}`}>
-                                {isLive ? 'On Air' : hasSlides ? 'Loaded' : 'Empty'}
-                            </div>
-                        </div>
-                    </div>
-                    <div className="surface space-y-3 rounded-lg p-3">
-                        <div className="flex items-start justify-between gap-3">
-                            <div>
-                                <div className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">{deckType}</div>
-                                <div className="text-2xl font-bold text-slate-900 dark:text-white">
-                                    {hasSlides ? `Slide ${presState.currentIdx + 1}` : 'No Deck'}
-                                    <span className="text-slate-400 dark:text-slate-600"> / {presState.totalSlides}</span>
+                                <img src={slide.thumb} alt={`Slide ${idx + 1}`} className="pointer-events-none absolute inset-0 h-full w-full object-contain" />
+                                <span className="absolute bottom-1 left-1 rounded bg-black/75 px-1.5 py-0.5 text-[11px] font-bold text-white">{idx + 1}</span>
+                                <div className="absolute right-1 top-1 flex gap-1 opacity-0 transition group-hover:opacity-100 focus-within:opacity-100">
+                                    <button onClick={() => moveEdit(idx, idx - 1)} disabled={idx === 0} aria-label={`Move slide ${idx + 1} earlier`} title="Move earlier" className={`${cardActionClass} disabled:opacity-30`}><ChevronLeft className="h-3.5 w-3.5" /></button>
+                                    <button onClick={() => moveEdit(idx, idx + 1)} disabled={idx === editSlides.length - 1} aria-label={`Move slide ${idx + 1} later`} title="Move later" className={`${cardActionClass} disabled:opacity-30`}><ChevronRight className="h-3.5 w-3.5" /></button>
+                                    <button onClick={() => setEditSlides(current => current.filter((_, i) => i !== idx))} aria-label={`Remove slide ${idx + 1}`} title="Remove slide" className={`${cardActionClass} hover:!bg-red-600`}><Trash2 className="h-3.5 w-3.5" /></button>
                                 </div>
                             </div>
-                            <div className="flex items-center gap-2">
-                                <input
-                                    type="number"
-                                    min="1"
-                                    max={presState.totalSlides || 1}
-                                    value={jumpInput}
-                                    onChange={e => setJumpInput(e.target.value)}
-                                    onKeyDown={e => e.key === 'Enter' && jumpToSlide()}
-                                    disabled={!hasSlides}
-                                    className="control-field w-20 px-3 py-2 text-sm disabled:opacity-40"
-                                    title="Jump to slide"
-                                />
-                                <button onClick={jumpToSlide} disabled={!hasSlides} className="control-button-muted px-3 py-2 text-xs font-bold disabled:opacity-30">
-                                    Jump
-                                </button>
-                            </div>
-                        </div>
-                        {renderPreview(0, isLive ? 'Live Slide' : 'Loaded Preview', true)}
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                            {renderPreview(-1, 'Previous')}
-                            {renderPreview(1, 'Next')}
-                        </div>
+                        ))}
                     </div>
-                </section>
-
-                <section className="space-y-4">
-                    <h4 className="text-md font-medium text-slate-800 dark:text-slate-200">Live Controls</h4>
-                    <div className="surface space-y-3 rounded-lg p-3">
-                        <div className="grid grid-cols-2 gap-2">
-                            <button onClick={handleGoLive} disabled={!hasSlides || isLive} className="bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-3 rounded-lg font-bold transition active:scale-95 disabled:opacity-30 flex items-center justify-center gap-2">
-                                <Play size={16} /> Go Live
-                            </button>
-                            <button onClick={handleTakeDown} disabled={!hasSlides || !isLive} className="control-button-muted flex items-center justify-center gap-2 px-4 py-3 font-bold active:scale-95 disabled:opacity-30">
-                                <Square size={15} /> Take Down
-                            </button>
-                        </div>
-
-                        <div className="grid grid-cols-4 gap-2">
-                            <button onClick={() => navigate('first')} disabled={!hasSlides || presState.currentIdx === 0} className="control-button-muted p-3 active:scale-95 disabled:opacity-30" title="First slide">
-                                <ChevronsLeft size={18} className="mx-auto" />
-                            </button>
-                            <button onClick={() => navigate('prev')} disabled={!hasSlides || (!presState.isCanva && presState.currentIdx === 0)} className="control-button-muted p-3 active:scale-95 disabled:opacity-30" title="Previous slide">
-                                <ChevronLeft size={18} className="mx-auto" />
-                            </button>
-                            <button onClick={() => navigate('next')} disabled={!hasSlides || (!presState.isCanva && presState.currentIdx >= presState.totalSlides - 1)} className="bg-indigo-600 hover:bg-indigo-500 text-white p-3 rounded-lg transition disabled:opacity-30 shadow-lg shadow-indigo-600/20 active:scale-95" title="Next slide">
-                                <ChevronRight size={18} className="mx-auto" />
-                            </button>
-                            <button onClick={() => navigate('last')} disabled={!hasSlides || presState.currentIdx >= presState.totalSlides - 1} className="control-button-muted p-3 active:scale-95 disabled:opacity-30" title="Last slide">
-                                <ChevronsRight size={18} className="mx-auto" />
-                            </button>
-                        </div>
-
-                        {presState.isCanva && (
-                            <div className="p-3 bg-purple-500/10 border border-purple-500/20 rounded-lg">
-                                <p className="text-[10px] text-purple-400 font-medium leading-relaxed">
-                                    Canva runs as its own viewer, so next/prev send a keypress into the embed — the clicker and arrow keys work, but the app can't know which slide is up, so there are no prev/next previews and no jump-to-slide. Export the deck as a PDF and upload it here for full control.
-                                </p>
-                            </div>
-                        )}
-
-                        <button onClick={handleStop} disabled={!hasSlides && !isLive} className="w-full bg-red-600/10 hover:bg-red-600 text-red-600 hover:text-white border border-red-600/20 py-3 rounded-xl font-bold uppercase tracking-widest text-[10px] transition active:scale-95 disabled:opacity-30">
-                            Stop Presentation
-                        </button>
-                    </div>
-                </section>
-            </div>
-
-            {/* Every slide in the loaded deck, full width so the tiles stay big enough
-                to recognise. Clicking one is an absolute pres_goto — identical to the
-                Jump box, so if the deck is already live the click cuts straight to that
-                slide on the output. Full width and below the three columns rather than
-                inside the Preview column: a 40-slide deck needs the room, and the
-                prev/next/Go Live controls must not move when it opens. */}
-            {showAllSlides && canPickSlide && (
-                <section className="space-y-2 border-t section-rule pt-4">
-                    <div className="flex flex-wrap items-end justify-between gap-2">
-                        <div>
-                            <h4 className="text-md font-medium text-slate-800 dark:text-slate-200">All Slides</h4>
-                            <p className="text-xs text-slate-500">
-                                {isLive
-                                    ? 'Deck is live — clicking a slide puts it on air immediately.'
-                                    : 'Click a slide to select it. It goes on air when you hit Go Live.'}
-                            </p>
-                        </div>
-                        <button onClick={() => setShowAllSlides(false)} className="control-button-muted px-3 py-1.5 text-xs font-medium active:scale-95">
-                            Hide
-                        </button>
-                    </div>
-                    <div className="surface grid max-h-[26rem] grid-cols-2 gap-3 overflow-y-auto rounded-lg p-3 sm:grid-cols-3 lg:grid-cols-5 2xl:grid-cols-8">
-                        {slideIndexes.map(i => {
-                            const isCurrent = i === presState.currentIdx;
+                ) : !linkDeck && !thumbs ? (
+                    <div className="flex items-center gap-2 py-4 text-xs text-slate-500"><LoaderCircle className="h-4 w-4 animate-spin" /> Loading slides…</div>
+                ) : (
+                    <div className={tileGrid}>
+                        {Array.from({ length: count }, (_, i) => {
+                            const isOnAir = isLiveDeck && !presState.isCanva && i === presState.currentIdx;
                             return (
                                 <button
-                                    key={`${presState.deckId || 'local'}-${i}`}
-                                    ref={isCurrent ? activeTileRef : null}
-                                    onClick={() => goToIndex(i)}
-                                    title={`Go to slide ${i + 1}`}
-                                    className={`relative aspect-video overflow-hidden rounded-lg bg-black transition active:scale-95 ${isCurrent
-                                        ? (isLive ? 'border-2 border-red-500' : 'border-2 border-emerald-500')
-                                        : 'border border-slate-300 hover:border-indigo-500 dark:border-slate-700'}`}
+                                    key={`${item.id}-${i}`}
+                                    ref={isOnAir ? liveTileRef : null}
+                                    onClick={() => takeSlide(item, i)}
+                                    aria-label={`Slide ${i + 1}${isOnAir ? (isLive ? ', on air' : ', ready') : ''}`}
+                                    aria-current={isOnAir ? 'true' : undefined}
+                                    className={`group relative aspect-video overflow-hidden rounded-lg bg-black transition active:scale-[0.98] ${isOnAir ? (isLive ? 'ring-2 ring-red-500' : 'ring-2 ring-amber-500') : 'ring-1 ring-slate-300 hover:ring-2 hover:ring-indigo-500 dark:ring-slate-700'}`}
                                 >
-                                    {/* Image tiles defer natively via loading="lazy" — one
-                                        ~320px thumbnail each, and the browser handles it
-                                        better than an observer per tile would. Slide embeds
-                                        have no such attribute, so those still wait on
-                                        LazyMount rather than opening 40 iframes at once. */}
-                                    {presState.mode === 'images' ? (
-                                        <img
-                                            src={getImageSrcForIndex(i, { w: 320 })}
-                                            alt={`Slide ${i + 1}`}
-                                            loading="lazy"
-                                            decoding="async"
-                                            className="absolute inset-0 h-full w-full object-contain"
-                                        />
-                                    ) : (
+                                    {linkDeck ? (
                                         <LazyMount className="absolute inset-0">
-                                            <iframe
-                                                src={getIframeSrcForIndex(i)}
-                                                title={`Slide ${i + 1}`}
-                                                className="absolute left-0 top-0 h-[1000%] w-[1000%] origin-top-left scale-[0.1] border-none"
-                                                style={{ pointerEvents: 'none' }}
-                                            />
+                                            <iframe src={linkSlideSrc(i)} title={`Slide ${i + 1}`} tabIndex={-1} className="pointer-events-none absolute left-0 top-0 h-[1000%] w-[1000%] origin-top-left scale-[0.1] border-none" />
                                         </LazyMount>
+                                    ) : (
+                                        <img src={thumbs[i]} alt={`Slide ${i + 1}`} loading="lazy" decoding="async" className="absolute inset-0 h-full w-full object-contain" />
                                     )}
-                                    <span className="absolute bottom-0 right-0 bg-black/70 px-1.5 py-0.5 text-[10px] font-bold text-white">{i + 1}</span>
-                                    {isCurrent && (
-                                        <span className={`absolute left-0 top-0 px-1.5 py-0.5 text-[9px] font-black uppercase tracking-wider text-white ${isLive ? 'bg-red-600' : 'bg-emerald-600'}`}>
-                                            {isLive ? 'On Air' : 'Current'}
-                                        </span>
-                                    )}
+                                    <span className="absolute bottom-1 left-1 rounded bg-black/75 px-1.5 py-0.5 text-[11px] font-bold text-white">{i + 1}</span>
+                                    {isOnAir && <span className="absolute left-1 top-1">{isLive ? onAirTag('ON AIR') : <span className="rounded bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold text-black">READY</span>}</span>}
                                 </button>
                             );
                         })}
                     </div>
-                </section>
-            )}
+                )}
+            </div>
+        );
+    };
 
-            {isStaging && (
-                <section className="space-y-3 border-t section-rule pt-4">
-                    <div className="flex flex-col sm:flex-row sm:justify-between sm:items-end gap-3">
-                        <div>
-                            <h4 className="text-md font-medium text-emerald-500">Arrange Slides</h4>
-                            
-                        </div>
-                        <div className="flex items-center gap-3">
-                            <button onClick={cancelStaging} className="text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white text-sm font-medium transition">Cancel</button>
-                            <button onClick={addStagedToLibrary} disabled={!stagingImages.length || isProcessing} className="control-button-muted px-4 py-2 font-medium active:scale-95 disabled:opacity-40" title="Save to Library">
-                                Save
-                            </button>
-                            <button onClick={commitStagedImages} disabled={!stagingImages.length || isProcessing} className="bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 rounded-lg font-bold transition shadow-lg shadow-emerald-600/20 disabled:opacity-40 flex items-center gap-2">
-                                <Upload size={16} /> Preview Loaded ({stagingImages.length})
-                            </button>
-                        </div>
-                    </div>
+    // ---------------------------------------------------------------- library views
 
-                    {isSaving && saveSource === 'images' && (
-                        <div className="surface space-y-2 rounded-lg p-3">
-                            <label className="block text-[10px] font-bold text-indigo-400 uppercase tracking-widest">Name your presentation</label>
-                            <div className="flex gap-2">
-                                <input
-                                    type="text"
-                                    autoFocus
-                                    value={newName}
-                                    onChange={e => {
-                                        setNewName(e.target.value);
-                                        setSaveWarning('');
-                                    }}
-                                    placeholder="e.g. Morning Service Deck"
-                                    className="control-field flex-1 border-indigo-500/50 px-3 py-1.5 text-sm focus:ring-1 focus:ring-indigo-500"
-                                    onKeyDown={e => {
-                                        if (e.key === 'Enter') confirmSave();
-                                        if (e.key === 'Escape') cancelSave();
-                                    }}
-                                />
-                                <button onClick={confirmSave} className="bg-indigo-600 hover:bg-indigo-500 text-white px-3 py-1.5 rounded-lg text-xs font-bold transition" title="Confirm save">
-                                    <Check size={15} />
-                                </button>
-                                <button onClick={cancelSave} className="text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 px-2 transition" title="Cancel save">
-                                    <X size={15} />
-                                </button>
+    const cover = (item, className) => {
+        const Icon = deckIcon(getDeckType(item));
+        return (
+            <div className={`relative overflow-hidden bg-black ${className}`}>
+                {item.cover
+                    ? <img src={item.cover} alt="" className="absolute inset-0 h-full w-full object-contain" />
+                    : <div className="absolute inset-0 flex items-center justify-center bg-slate-800"><Icon className="h-6 w-6 text-slate-500" /></div>}
+            </div>
+        );
+    };
+
+    const itemActions = (item, className = '') => (
+        <div className={`flex gap-1 ${className}`} onClick={e => e.stopPropagation()}>
+            <button onClick={() => startRename(item)} aria-label={`Rename ${item.name}`} title="Rename" className={cardActionClass}><Pencil className="h-3.5 w-3.5" /></button>
+            <button onClick={() => removeFromLibrary(item)} aria-label={`Delete ${item.name}`} title="Delete" className={`${cardActionClass} hover:!bg-red-600`}><Trash2 className="h-3.5 w-3.5" /></button>
+        </div>
+    );
+
+    const nameField = (item, textClass) => (renamingId === item.id ? (
+        <input
+            type="text"
+            autoFocus
+            value={renameValue}
+            onClick={e => e.stopPropagation()}
+            onChange={e => setRenameValue(e.target.value)}
+            onKeyDown={e => { if (e.key === 'Enter') commitRename(); if (e.key === 'Escape') setRenamingId(null); }}
+            onBlur={commitRename}
+            aria-label="Presentation name"
+            className="control-field h-7 w-full px-2 text-[13px]"
+        />
+    ) : (
+        <p className={`truncate font-semibold text-slate-800 dark:text-slate-100 ${textClass}`} title={item.name}>{item.name}</p>
+    ));
+
+    const renderList = () => (
+        <div className="flex flex-col gap-2">
+            {filteredLibrary.map(item => {
+                const isOpen = openId === item.id;
+                const onAir = liveItem?.id === item.id && isLive;
+                return (
+                    <div key={item.id} className={`media-card overflow-hidden rounded-xl transition ${onAir ? 'ring-2 ring-red-500' : isOpen ? 'ring-2 ring-indigo-500/60' : ''}`}>
+                        <div
+                            role="button"
+                            tabIndex={0}
+                            aria-expanded={isOpen}
+                            onClick={() => renamingId !== item.id && toggleOpen(item)}
+                            onKeyDown={e => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); toggleOpen(item); } }}
+                            className="group flex h-[72px] cursor-pointer items-center gap-3 pr-3 focus:outline-none focus-visible:bg-indigo-500/10"
+                        >
+                            {cover(item, 'h-full flex-none w-32')}
+                            <div className="min-w-0 flex-1">
+                                {nameField(item, 'text-[13px]')}
+                                <p className="mt-0.5 truncate text-[11px] font-semibold uppercase tracking-wider text-slate-500">{deckLabel(item)} · {slideCountLabel(item.totalSlides || 1)}</p>
                             </div>
-                            {saveWarning && <div className="text-[10px] text-amber-500 font-medium">{saveWarning}</div>}
+                            {deckStatus(item)}
+                            {itemActions(item, 'opacity-0 transition group-hover:opacity-100 focus-within:opacity-100')}
+                            <ChevronDown className={`h-5 w-5 flex-none text-slate-400 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
                         </div>
+                        {isOpen && <div className="border-t section-rule px-2 pb-2">{renderOpenSlides(item)}</div>}
+                    </div>
+                );
+            })}
+        </div>
+    );
+
+    // Grid: the open deck's slides fold out as a full-width band right under its row of cards.
+    // `grid-flow-row-dense` lets the cards after it backfill the rest of that row, so the band
+    // always sits directly below the card that was clicked.
+    const renderGrid = () => (
+        <div className="grid grid-flow-row-dense grid-cols-[repeat(auto-fill,minmax(190px,1fr))] gap-3 @2xl:gap-4">
+            {filteredLibrary.map(item => {
+                const isOpen = openId === item.id;
+                const onAir = liveItem?.id === item.id && isLive;
+                return [
+                    <div
+                        key={item.id}
+                        role="button"
+                        tabIndex={0}
+                        aria-expanded={isOpen}
+                        onClick={() => renamingId !== item.id && toggleOpen(item)}
+                        onKeyDown={e => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); toggleOpen(item); } }}
+                        className={`media-card group relative flex cursor-pointer flex-col overflow-hidden rounded-xl transition focus:outline-none ${onAir ? 'ring-2 ring-red-500' : isOpen ? 'ring-2 ring-indigo-500' : ''}`}
+                    >
+                        <div className="relative">
+                            {cover(item, 'aspect-video w-full')}
+                            <span className="absolute left-2 top-2">{deckStatus(item)}</span>
+                            <span className="absolute bottom-2 right-2 rounded bg-black/75 px-1.5 py-0.5 text-[11px] font-semibold text-white">{slideCountLabel(item.totalSlides || 1)}</span>
+                            {itemActions(item, 'absolute right-2 top-2 opacity-0 transition group-hover:opacity-100 focus-within:opacity-100')}
+                        </div>
+                        <div className="flex min-w-0 items-center gap-1 px-3 py-2">
+                            <div className="min-w-0 flex-1">
+                                {nameField(item, 'text-[13px]')}
+                                <p className="mt-0.5 truncate text-[11px] font-semibold uppercase tracking-wider text-slate-500">{deckLabel(item)}</p>
+                            </div>
+                            <ChevronDown className={`h-4 w-4 flex-none text-slate-400 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
+                        </div>
+                    </div>,
+                    isOpen && (
+                        <div key={`${item.id}-band`} className="col-span-full rounded-xl bg-indigo-500/5 p-2 ring-1 ring-indigo-500/30">
+                            <p className="px-1 text-[13px] font-semibold text-slate-800 dark:text-slate-100">{item.name}</p>
+                            {renderOpenSlides(item)}
+                        </div>
+                    )
+                ];
+            })}
+        </div>
+    );
+
+    // ---------------------------------------------------------------- layout
+
+    const dock = renderDock();
+
+    return (
+        <div className="@container flex flex-col gap-4">
+            <input
+                ref={fileInputRef}
+                type="file"
+                accept={FILE_ACCEPT}
+                multiple
+                className="hidden"
+                onChange={e => importFiles(e.target.files)}
+            />
+
+            {/* ===== Header: search · view · ⋯ · Add (same shape as Media) ===== */}
+            <div className="flex items-center gap-2 @xl:gap-3">
+                <label className="control-field flex h-9 min-w-0 flex-1 items-center gap-2 px-3" style={{ maxWidth: '18rem' }}>
+                    <Search className="h-4 w-4 flex-none text-slate-400" />
+                    <input
+                        type="text"
+                        value={search}
+                        onChange={e => setSearch(e.target.value)}
+                        placeholder="Search presentations"
+                        aria-label="Search presentations"
+                        className="min-w-0 flex-1 bg-transparent text-sm outline-none"
+                    />
+                    {search && (
+                        <button onClick={() => setSearch('')} aria-label="Clear search" className="text-slate-400 hover:text-slate-600"><X className="h-4 w-4" /></button>
                     )}
-
-                    <div className="grid grid-cols-1 xl:grid-cols-[minmax(280px,0.85fr)_minmax(420px,1.4fr)] gap-4">
-                        <div className="surface rounded-lg p-3">
-                            <div className="aspect-video bg-black rounded-lg border-2 border-emerald-500 overflow-hidden relative">
-                                {stagingImages[selectedStagedIdx]?.src ? (
-                                    <img src={stagingImages[selectedStagedIdx].src} alt="Selected staged slide" className="w-full h-full object-contain" />
-                                ) : (
-                                    <div className="absolute inset-0 flex items-center justify-center text-slate-700 text-[10px] uppercase font-bold tracking-widest">No Slide</div>
-                                )}
+                </label>
+                <div className="ml-auto flex flex-none items-center gap-2">
+                    <div className="surface-muted flex items-center rounded-lg p-1">
+                        <button onClick={() => setViewMode('list')} aria-label="List view" title="List view" aria-pressed={viewMode === 'list'} className={`rounded-md p-1.5 transition ${viewMode === 'list' ? 'bg-indigo-600 text-white' : 'text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'}`}><List className="h-4 w-4" /></button>
+                        <button onClick={() => setViewMode('grid')} aria-label="Grid view" title="Grid view" aria-pressed={viewMode === 'grid'} className={`rounded-md p-1.5 transition ${viewMode === 'grid' ? 'bg-indigo-600 text-white' : 'text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'}`}><Grid className="h-4 w-4" /></button>
+                    </div>
+                    <div className="relative" ref={moreMenuRef}>
+                        <button onClick={() => setMoreMenuOpen(open => !open)} aria-haspopup="menu" aria-expanded={moreMenuOpen} aria-label="Library options" title="Library options"
+                            className="surface-muted flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 transition hover:text-slate-800 dark:hover:text-slate-200">
+                            <MoreHorizontal className="h-5 w-5" />
+                        </button>
+                        {moreMenuOpen && (
+                            <div role="menu" className="surface-raised absolute right-0 top-12 z-30 w-72 rounded-xl p-1.5 shadow-2xl">
+                                <button role="menuitem" onClick={clearLibrary} disabled={library.length === 0}
+                                    className="flex w-full flex-col items-start rounded-lg px-3 py-2.5 text-left text-sm font-semibold text-red-600 transition hover:bg-red-600/10 disabled:cursor-not-allowed disabled:opacity-40">
+                                    Clear entire library…
+                                    <span className="text-xs font-normal text-slate-500 dark:text-slate-400">Deletes every saved presentation. You’ll be asked to confirm.</span>
+                                </button>
                             </div>
-                            <div className="mt-2 text-xs text-slate-500 truncate">
-                                Selected: slide {stagingImages.length ? selectedStagedIdx + 1 : 0} · {stagingImages[selectedStagedIdx]?.name || 'None'}
+                        )}
+                    </div>
+                    <div className="relative" ref={addMenuRef}>
+                        <button
+                            onClick={() => setAddMenuOpen(open => !open)}
+                            aria-haspopup="menu"
+                            aria-expanded={addMenuOpen}
+                            disabled={isImporting}
+                            className="flex h-9 items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 text-[13px] font-semibold text-white shadow-sm transition hover:bg-indigo-500 active:scale-95 disabled:opacity-50"
+                        >
+                            <Plus className="h-4 w-4" />
+                            Add<span className="-ml-1 hidden @md:inline">&nbsp;slides</span>
+                            <ChevronDown className="h-4 w-4 opacity-80" />
+                        </button>
+                        {addMenuOpen && (
+                            <div role="menu" className="surface-raised absolute right-0 top-12 z-30 w-80 rounded-xl p-1.5 shadow-2xl">
+                                <button role="menuitem" onClick={() => { setAddMenuOpen(false); fileInputRef.current?.click(); }} className={addMenuItemClass}>
+                                    PowerPoint, Keynote or PDF
+                                    <span className="text-xs font-normal text-slate-500 dark:text-slate-400">From your computer, or drag files onto the page</span>
+                                </button>
+                                <button role="menuitem" onClick={() => { setAddMenuOpen(false); fileInputRef.current?.click(); }} className={addMenuItemClass}>
+                                    Images
+                                    <span className="text-xs font-normal text-slate-500 dark:text-slate-400">Pick several — each image becomes a slide</span>
+                                </button>
+                                <div className="section-rule my-1 h-px" />
+                                <button role="menuitem" onClick={() => { setAddMenuOpen(false); setGoogleOpen(true); setGoogleError(''); }} className={addMenuItemClass}>
+                                    Google Slides link
+                                    <span className="text-xs font-normal text-slate-500 dark:text-slate-400">Imports every slide; update it any time</span>
+                                </button>
+                                <p className="px-3 pb-2 pt-1 text-xs text-slate-500 dark:text-slate-400">
+                                    Using Canva? Choose Share → Download → PDF or PowerPoint in Canva, then import the file here.
+                                </p>
                             </div>
-                        </div>
+                        )}
+                    </div>
+                </div>
+            </div>
 
-                        <div className="surface flex snap-x gap-3 overflow-x-auto rounded-lg p-3 pb-3">
-                            {stagingImages.map((img, idx) => (
-                                <div
-                                    key={img.id}
-                                    className="flex-none w-40 space-y-2 snap-center cursor-grab active:cursor-grabbing"
-                                    draggable
-                                    onClick={() => setSelectedStagedIdx(idx)}
-                                    onDragStart={(e) => handleDragStart(e, idx)}
-                                    onDrop={(e) => handleDrop(e, idx)}
-                                    onDragOver={handleDragOver}
-                                >
-                                    <div className="text-[10px] font-bold text-slate-500 text-center flex items-center justify-center gap-1">
-                                        <GripVertical size={12} className="text-slate-400" />
-                                        <span>Slide {idx + 1}</span>
-                                    </div>
-                                    <div className={`aspect-video bg-black rounded-lg overflow-hidden relative group ${idx === selectedStagedIdx ? 'border-2 border-emerald-500' : 'border border-slate-300 dark:border-slate-700'}`}>
-                                        <img src={img.src} alt={`Staged slide ${idx + 1}`} className="w-full h-full object-cover pointer-events-none" />
-                                        <div className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 transition flex items-center justify-center gap-2">
-                                            <button onClick={(e) => { e.stopPropagation(); moveStagedImage(idx, -1); }} disabled={idx === 0} className="bg-slate-700 hover:bg-slate-600 text-white p-2 rounded-full disabled:opacity-40" title="Move left">
-                                                <ArrowUp size={14} />
-                                            </button>
-                                            <button onClick={(e) => { e.stopPropagation(); moveStagedImage(idx, 1); }} disabled={idx === stagingImages.length - 1} className="bg-slate-700 hover:bg-slate-600 text-white p-2 rounded-full disabled:opacity-40" title="Move right">
-                                                <ArrowDown size={14} />
-                                            </button>
-                                            <button onClick={(e) => { e.stopPropagation(); removeStagedImage(idx); }} className="bg-red-600 hover:bg-red-500 text-white p-2 rounded-full" title="Remove slide">
-                                                <Trash2 size={14} />
-                                            </button>
-                                        </div>
-                                    </div>
-                                </div>
-                            ))}
+            {/* ===== Google Slides panel (opens from the Add menu, like Media's add panels) ===== */}
+            {googleOpen && (
+                <div className="surface space-y-3 rounded-xl p-4">
+                    <div className="flex items-center justify-between">
+                        <h3 className="text-sm font-bold text-slate-800 dark:text-slate-100">Import from Google Slides</h3>
+                        <button onClick={() => { setGoogleOpen(false); setGoogleError(''); }} className="control-button-muted px-3 py-1.5 text-xs font-bold">Done</button>
+                    </div>
+                    <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); importGoogle(); }}>
+                        <input type="text" value={googleUrl} onChange={e => { setGoogleUrl(e.target.value); setGoogleError(''); }} placeholder="Paste a Google Slides link" autoFocus
+                            className="control-field h-10 flex-1 px-3 text-sm" />
+                        <button type="submit" disabled={isImporting} className="h-10 flex-none rounded-lg bg-indigo-600 px-4 text-sm font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50">
+                            {isImporting ? 'Importing…' : 'Import'}
+                        </button>
+                    </form>
+                    {googleError
+                        ? <p role="alert" className="text-xs font-medium text-red-600 dark:text-red-400">{googleError}</p>
+                        : <p className="text-xs text-slate-500 dark:text-slate-400">The deck must be shared as “Anyone with the link”. Every slide is copied in, so it works without internet once imported.</p>}
+                </div>
+            )}
+
+            {notice && (
+                <div role={notice.tone === 'error' ? 'alert' : 'status'} className={`flex items-start justify-between gap-3 rounded-lg px-3 py-2 text-sm ${notice.tone === 'error' ? 'bg-red-500/10 text-red-700 dark:text-red-300' : 'bg-indigo-500/10 text-indigo-700 dark:text-indigo-300'}`}>
+                    <span>{notice.text}</span>
+                    <button onClick={() => setNotice(null)} aria-label="Dismiss" className="flex-none rounded p-0.5 hover:bg-black/5"><X className="h-4 w-4" /></button>
+                </div>
+            )}
+
+            {isImporting && (
+                <div role="status" className="surface flex items-center gap-3 rounded-xl px-4 py-3">
+                    <LoaderCircle className="h-5 w-5 flex-none animate-spin text-indigo-500" />
+                    <span className="text-sm font-medium text-slate-700 dark:text-slate-200">{importing}</span>
+                </div>
+            )}
+
+            {/* Remote browsers have no Live Preview column to dock into. */}
+            {!dockEl && dock}
+
+            {/* ===== Library (also a drop target for files from your computer) ===== */}
+            <div className="relative min-w-0" {...dropProps}>
+                {isDropActive && (
+                    <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-xl border-2 border-dashed border-indigo-500 bg-indigo-500/10">
+                        <div className="flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white shadow-lg">
+                            <Upload className="h-4 w-4" /> Drop to add to the slide library
                         </div>
                     </div>
-                </section>
-            )}
+                )}
+
+                <h2 className="mb-3 truncate text-base font-semibold text-slate-800 dark:text-slate-100">
+                    Presentations
+                    <span className="ml-2 text-sm font-medium text-slate-500">{filteredLibrary.length}</span>
+                </h2>
+
+                {filteredLibrary.length === 0 ? (
+                    <div className="flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-slate-300 py-16 text-center dark:border-slate-700">
+                        <Presentation className="h-8 w-8 text-slate-400" />
+                        <p className="text-sm font-semibold text-slate-600 dark:text-slate-300">
+                            {search ? 'No presentations match your search' : 'Your slide library is empty'}
+                        </p>
+                        {!search && (
+                            <>
+                                <p className="text-xs text-slate-500">Drag a PowerPoint, Keynote or PDF file here, or use <strong>Add slides</strong>.</p>
+                                <button onClick={() => fileInputRef.current?.click()} className="mt-2 flex h-9 items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 text-[13px] font-semibold text-white transition hover:bg-indigo-500">
+                                    <Upload className="h-4 w-4" /> Import a file
+                                </button>
+                            </>
+                        )}
+                    </div>
+                ) : viewMode === 'grid' ? renderGrid() : renderList()}
+            </div>
+
+            {dockEl && dock && createPortal(dock, dockEl)}
         </div>
     );
 }

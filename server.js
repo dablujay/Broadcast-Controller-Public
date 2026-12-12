@@ -9,6 +9,7 @@ import fs from 'fs';
 import os from 'os';
 import crypto from 'crypto';
 import { spawn as defaultSpawn } from 'child_process';
+import { convertPresentationToPdf, fetchGoogleSlidesPdf, ImportError, MAX_IMPORT_BYTES } from './presentation_import.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1634,6 +1635,41 @@ app.get('/api/presentation/resolve-link', requireAuth, async (req, res) => {
     }
 });
 
+// Slide import helpers for the desktop Slides page. Both answer with a PDF, which the page
+// renders to slide images itself — the same path as importing a PDF directly.
+function sendImportError(res, err, fallback) {
+    if (err instanceof ImportError) return res.status(err.status).json({ error: err.message });
+    console.error(fallback, err);
+    return res.status(500).json({ error: fallback });
+}
+
+// PowerPoint / Keynote / OpenDocument → PDF, using whichever office app this machine has.
+app.post('/api/presentation/convert', requireLocalAuth,
+    express.raw({ type: () => true, limit: MAX_IMPORT_BYTES }),
+    async (req, res) => {
+        try {
+            const fileName = String(req.query.name || '').slice(0, 260);
+            const { pdf } = await convertPresentationToPdf(req.body, fileName);
+            res.set('Content-Type', 'application/pdf');
+            res.set('Cache-Control', 'no-store');
+            return res.send(pdf);
+        } catch (err) {
+            return sendImportError(res, err, 'Could not convert that presentation.');
+        }
+    });
+
+// Google Slides deck → PDF, so it imports with its real slide count and works offline after.
+app.get('/api/presentation/google-pdf', requireLocalAuth, async (req, res) => {
+    try {
+        const pdf = await fetchGoogleSlidesPdf(String(req.query.id || ''));
+        res.set('Content-Type', 'application/pdf');
+        res.set('Cache-Control', 'no-store');
+        return res.send(pdf);
+    } catch (err) {
+        return sendImportError(res, err, 'Could not download that Google Slides deck.');
+    }
+});
+
 // Single slide image for image/PDF decks. Lets the slides remote (and, since the
 // pres_update payload split, every output window too) render slides without ever
 // receiving the whole `images` array over the socket.
@@ -1804,7 +1840,10 @@ function normalizePresState(data) {
             images,
             thumbs,
             isCanva: Boolean(data.isCanva),
-            showing: Boolean(data.showing)
+            showing: Boolean(data.showing),
+            // The deck's library name, so every controller (and a reload) can say which
+            // deck is up instead of just "Google Slides".
+            title: typeof data.title === 'string' ? data.title.trim().slice(0, 200) : ''
         }
     };
 }
@@ -2220,6 +2259,7 @@ function getPresMeta() {
         totalSlides: state.totalSlides || 0,
         isCanva: Boolean(state.isCanva),
         showing: Boolean(state.showing),
+        title: state.title || '',
         deckId: currentPresDeckId
     };
 }
@@ -3113,6 +3153,14 @@ io.on('connection', (socket) => {
     socket.on('request_pres_state', () => sendPresStateTo(socket));
 
     // The desktop panel owns the saved-deck library; cache it so remotes can list it.
+    // A remote picked a saved deck. Only the desktop holds the slides (in its own browser
+    // storage), so ask the desktop controller to load it rather than loading it here.
+    socket.on('pres_library_load', (payload) => {
+        const id = typeof payload?.id === 'string' ? payload.id.slice(0, 64) : '';
+        if (!id || !currentPresLibrary.some(item => item?.id === id)) return;
+        io.to('local').emit('pres_library_load', { id });
+    });
+
     socket.on('pres_library_update', (library) => {
         currentPresLibrary = Array.isArray(library) ? library : [];
         socket.broadcast.emit('pres_library_update', currentPresLibrary);

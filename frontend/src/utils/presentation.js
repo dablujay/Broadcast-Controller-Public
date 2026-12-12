@@ -31,6 +31,7 @@ export const EMPTY_PRESENTATION = {
     thumbs: [],
     isCanva: false,
     showing: false,
+    title: '',
     deckId: ''
 };
 
