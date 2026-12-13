@@ -3,6 +3,8 @@ import { authUrl } from '../auth';
 import { createThrottledEmitter } from '../utils/performance';
 import { LAYER_Z } from './layerZ';
 
+const MAX_VIDEO_RECOVERY_ATTEMPTS = 5;
+
 export default function MediaGraphic({ socket, windowMode }) {
     const [mediaData, setMediaData] = useState(null);
     const [photoData, setPhotoData] = useState(null);
@@ -19,6 +21,12 @@ export default function MediaGraphic({ socket, windowMode }) {
     const audioSourceRef = useRef(null);
     const audioAnalyserRef = useRef(null);
     const audioLevelTimerRef = useRef(null);
+    const audioTrackedVideoRef = useRef(null);
+    const audioStreamCleanupRef = useRef(null);
+    const mediaStartTimerRef = useRef(null);
+    const recoveryAttemptsRef = useRef(0);
+    const lastLocalTimeRef = useRef(0);
+    const shouldPlayRef = useRef(true);
     const throttledTimeEmitRef = useRef(null);
     const throttledAudioEmitRef = useRef(null);
     const outputRole = new URLSearchParams(window.location.search);
@@ -85,6 +93,9 @@ export default function MediaGraphic({ socket, windowMode }) {
     const stopAudioLevelTracking = () => {
         if (audioLevelTimerRef.current) clearInterval(audioLevelTimerRef.current);
         audioLevelTimerRef.current = null;
+        audioStreamCleanupRef.current?.();
+        audioStreamCleanupRef.current = null;
+        audioTrackedVideoRef.current = null;
         if (audioSourceRef.current) {
             try { audioSourceRef.current.disconnect(); } catch (e) {}
             audioSourceRef.current = null;
@@ -99,42 +110,87 @@ export default function MediaGraphic({ socket, windowMode }) {
         }
     };
 
-    const startAudioLevelTracking = () => {
+    // The level meter only *listens* to the video. It used to capture the element with
+    // createMediaElementSource and send the sound on to the AudioContext's speakers, which made
+    // that AudioContext the only way the video's audio reached the Mac's output. When the macOS
+    // sound output changed mid-show (laptop speakers -> TV over HDMI), that AudioContext lost its
+    // device, the element's audio clock stopped, and the output went black and silent while the
+    // control-window preview kept playing. Now the element plays its own sound (Chromium moves it
+    // to the new default device by itself) and the meter reads a captured copy of the stream.
+    const startAudioLevelTracking = (video) => {
+        if (isPassiveOutput || !socket || mediaDataRef.current?.type !== 'local' || !video) return;
+        if (audioTrackedVideoRef.current === video && audioContextRef.current) return;
         stopAudioLevelTracking();
-        if (isPassiveOutput || !socket || mediaDataRef.current?.type !== 'local' || !localVideoRef.current) return;
 
         try {
             const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-            if (!AudioContextClass) return;
+            if (!AudioContextClass || typeof video.captureStream !== 'function') return;
 
-            const audioContext = new AudioContextClass();
-            const analyser = audioContext.createAnalyser();
-            analyser.fftSize = 256;
-            analyser.smoothingTimeConstant = 0.75;
+            const stream = video.captureStream();
+            const attach = () => {
+                if (audioContextRef.current || localVideoRef.current !== video) return;
+                if (stream.getAudioTracks().length === 0) return;
 
-            const source = audioContext.createMediaElementSource(localVideoRef.current);
-            source.connect(analyser);
-            analyser.connect(audioContext.destination);
+                const audioContext = new AudioContextClass();
+                const analyser = audioContext.createAnalyser();
+                analyser.fftSize = 256;
+                analyser.smoothingTimeConstant = 0.75;
 
-            const samples = new Uint8Array(analyser.frequencyBinCount);
-            audioContextRef.current = audioContext;
-            audioSourceRef.current = source;
-            audioAnalyserRef.current = analyser;
+                // Deliberately NOT connected to audioContext.destination: this context makes
+                // no sound, so it can never be what the audience hears or doesn't hear.
+                const source = audioContext.createMediaStreamSource(stream);
+                source.connect(analyser);
 
-            audioLevelTimerRef.current = setInterval(() => {
-                if (!audioAnalyserRef.current) return;
-                audioAnalyserRef.current.getByteFrequencyData(samples);
-                const average = samples.reduce((sum, value) => sum + value, 0) / samples.length;
-                throttledAudioEmitRef.current?.({
-                    level: isMutedRef.current ? 0 : Math.min(1, average / 160),
-                    muted: isMutedRef.current,
-                    ts: Date.now()
-                });
-            }, 200);
+                const samples = new Uint8Array(analyser.frequencyBinCount);
+                audioContextRef.current = audioContext;
+                audioSourceRef.current = source;
+                audioAnalyserRef.current = analyser;
+
+                audioLevelTimerRef.current = setInterval(() => {
+                    if (!audioAnalyserRef.current) return;
+                    audioAnalyserRef.current.getByteFrequencyData(samples);
+                    const average = samples.reduce((sum, value) => sum + value, 0) / samples.length;
+                    throttledAudioEmitRef.current?.({
+                        level: isMutedRef.current ? 0 : Math.min(1, average / 160),
+                        muted: isMutedRef.current,
+                        ts: Date.now()
+                    });
+                }, 200);
+            };
+
+            audioTrackedVideoRef.current = video;
+            // A video with no audio track yet (or none at all) gets one via addtrack, if ever.
+            stream.addEventListener('addtrack', attach);
+            audioStreamCleanupRef.current = () => stream.removeEventListener('addtrack', attach);
+            attach();
         } catch (error) {
             console.warn('Audio level tracking unavailable:', error);
             stopAudioLevelTracking();
         }
+    };
+
+    // Reload the on-air video in place and carry on from where it was. Used when the element
+    // errors or stalls, e.g. after the Mac's sound output device changes during playback.
+    const recoverLocalVideo = (reason) => {
+        const vid = localVideoRef.current;
+        if (!vid || mediaDataRef.current?.type !== 'local') return;
+        if (recoveryAttemptsRef.current >= MAX_VIDEO_RECOVERY_ATTEMPTS) {
+            console.error(`Output video failed (${reason}); giving up after ${MAX_VIDEO_RECOVERY_ATTEMPTS} reloads.`);
+            return;
+        }
+        recoveryAttemptsRef.current += 1;
+        const resumeAt = Number.isFinite(vid.currentTime) && vid.currentTime > 0
+            ? vid.currentTime
+            : lastLocalTimeRef.current;
+        console.warn(`Output video ${reason}; reloading at ${resumeAt.toFixed(1)}s (attempt ${recoveryAttemptsRef.current}).`);
+
+        stopAudioLevelTracking();
+        vid.addEventListener('loadedmetadata', () => {
+            if (localVideoRef.current !== vid) return;
+            if (Number.isFinite(vid.duration)) vid.currentTime = Math.min(resumeAt, vid.duration);
+            if (shouldPlayRef.current) vid.play().catch(() => {});
+        }, { once: true });
+        vid.load();
     };
 
     // Start tracking helper — only emit from the real graphics output, not preview iframes
@@ -169,6 +225,7 @@ export default function MediaGraphic({ socket, windowMode }) {
         if (isPassiveOutput || !socket || !localVideoRef.current) return;
         const vid = localVideoRef.current;
         if (!Number.isFinite(vid.duration) || vid.duration <= 0) return;
+        if (vid.currentTime > 0) lastLocalTimeRef.current = vid.currentTime;
         const payload = {
             currentTime: vid.currentTime || 0,
             duration: vid.duration
@@ -190,6 +247,9 @@ export default function MediaGraphic({ socket, windowMode }) {
         // is shared at module scope by all the graphics layers.
         const handleMediaPlay = (data) => {
             stopMediaTracking();
+            shouldPlayRef.current = true;
+            recoveryAttemptsRef.current = 0;
+            lastLocalTimeRef.current = 0;
             setMediaData(data);
             if (data.loop !== undefined) setLoop(data.loop);
             if (data.autoNext !== undefined) setAutoNext(data.autoNext);
@@ -228,9 +288,10 @@ export default function MediaGraphic({ socket, windowMode }) {
         };
 
         const handleTogglePlay = (shouldPlay) => {
+            shouldPlayRef.current = Boolean(shouldPlay);
             const currentMedia = mediaDataRef.current;
             if (currentMedia?.type === 'local' && localVideoRef.current) {
-                if (shouldPlay) localVideoRef.current.play();
+                if (shouldPlay) localVideoRef.current.play().catch(() => {});
                 else localVideoRef.current.pause();
             } else if (currentMedia?.type === 'youtube' && ytPlayerRef.current?.playVideo) {
                 try {
@@ -364,15 +425,17 @@ export default function MediaGraphic({ socket, windowMode }) {
 
             tryInitYouTubePlayer();
         } else if (mediaData.type === 'local') {
-            // Give local video a moment to mount
-            setTimeout(() => {
-                startMediaTracking();
-                startAudioLevelTracking();
-            }, 100);
+            // Give local video a moment to mount. The level meter starts from the element's
+            // onPlaying instead, so it always attaches to the element that is actually on air.
+            mediaStartTimerRef.current = setTimeout(startMediaTracking, 100);
         }
 
         return () => {
             cancelled = true;
+            if (mediaStartTimerRef.current) {
+                clearTimeout(mediaStartTimerRef.current);
+                mediaStartTimerRef.current = null;
+            }
             if (ytRetryTimerRef.current) {
                 clearTimeout(ytRetryTimerRef.current);
                 ytRetryTimerRef.current = null;
@@ -395,6 +458,41 @@ export default function MediaGraphic({ socket, windowMode }) {
             } catch (e) {}
         }
     }, [muted, mediaData]);
+
+    // When the Mac's sound output changes (e.g. switching to the TV over HDMI), make sure the
+    // on-air video is still going: reload it if it broke, nudge it if it paused itself.
+    useEffect(() => {
+        const devices = navigator.mediaDevices;
+        if (!devices?.addEventListener) return undefined;
+        let settleTimer = null;
+        const handleDeviceChange = () => {
+            clearTimeout(settleTimer);
+            // macOS fires several devicechange events while it switches; act once it settles.
+            settleTimer = setTimeout(() => {
+                if (mediaDataRef.current?.type !== 'local') return;
+                const vid = localVideoRef.current;
+                if (!vid) return;
+                if (vid.error) {
+                    recoverLocalVideo('errored after an audio device change');
+                    return;
+                }
+                if (!shouldPlayRef.current || vid.ended) return;
+                if (vid.paused) vid.play().catch(() => {});
+                // A video can also freeze without erroring or pausing. If the clock hasn't moved
+                // a couple of seconds later, reload it.
+                const before = vid.currentTime;
+                settleTimer = setTimeout(() => {
+                    if (localVideoRef.current !== vid || !shouldPlayRef.current || vid.ended) return;
+                    if (vid.error || vid.currentTime === before) recoverLocalVideo('froze after an audio device change');
+                }, 2000);
+            }, 500);
+        };
+        devices.addEventListener('devicechange', handleDeviceChange);
+        return () => {
+            clearTimeout(settleTimer);
+            devices.removeEventListener('devicechange', handleDeviceChange);
+        };
+    }, []);
 
     if (windowMode === 'stage') return null;
     if (!mediaData && !photoData) return null;
@@ -425,9 +523,11 @@ export default function MediaGraphic({ socket, windowMode }) {
                             onLoadedMetadata={emitLocalVideoTime}
                             onTimeUpdate={emitLocalVideoTime}
                             onSeeked={emitLocalVideoTime}
+                            onPlaying={(e) => startAudioLevelTracking(e.currentTarget)}
                             onEnded={handleMediaEnd}
                             onError={(e) => {
-                                console.error("Video Error:", e);
+                                console.error("Video Error:", e.currentTarget.error);
+                                recoverLocalVideo('errored');
                             }}
                         ></video>
                     )}
