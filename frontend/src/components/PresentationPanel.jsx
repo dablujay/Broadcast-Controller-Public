@@ -449,12 +449,19 @@ export default function PresentationPanel({ socket, isActive }) {
 
     // pdf.js is bundled, not fetched from a CDN (no integrity check in an Electron renderer, and
     // venue rigs are often offline). Loaded lazily to keep ~1MB out of the first bundle.
+    //
+    // The *legacy* build is required, not optional: the modern pdf.js 6 build calls
+    // Math.sumPrecise while unpacking fonts stored inside a PDF, which this app's Electron
+    // (Chromium 146) doesn't have. pdf.js then silently drops every embedded font and draws
+    // plain sans-serif — wrong fonts and uneven letter spacing on Canva, Google Slides and
+    // PowerPoint/Keynote imports. The legacy build carries the polyfills. See
+    // tests/pdfjs-build.test.js.
     const pdfjsPromiseRef = useRef(null);
     const loadPdfJs = () => {
         if (!pdfjsPromiseRef.current) {
-            pdfjsPromiseRef.current = import('pdfjs-dist').then((pdfjsLib) => {
+            pdfjsPromiseRef.current = import('pdfjs-dist/legacy/build/pdf.mjs').then((pdfjsLib) => {
                 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
-                    'pdfjs-dist/build/pdf.worker.min.mjs',
+                    'pdfjs-dist/legacy/build/pdf.worker.min.mjs',
                     import.meta.url
                 ).toString();
                 return pdfjsLib;
@@ -470,7 +477,16 @@ export default function PresentationPanel({ socket, isActive }) {
     const pdfToSlides = async (data, label) => {
         setImporting(`Opening ${label}…`);
         const pdfjsLib = await loadPdfJs();
-        const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(data) });
+        // Built-in stand-ins for fonts a PDF names but doesn't carry (Arial, Helvetica, Times…)
+        // and the character maps some fonts need. Copied into the build by vite.config.js;
+        // absolute URLs because the worker fetches them.
+        const pdfAssets = `${window.location.origin}/pdfjs`;
+        const loadingTask = pdfjsLib.getDocument({
+            data: new Uint8Array(data),
+            standardFontDataUrl: `${pdfAssets}/standard_fonts/`,
+            cMapUrl: `${pdfAssets}/cmaps/`,
+            cMapPacked: true
+        });
         const doc = await loadingTask.promise;
         const meta = await doc.getMetadata().catch(() => null);
         const slides = [];
